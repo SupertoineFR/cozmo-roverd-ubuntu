@@ -3,7 +3,7 @@ from __future__ import annotations
 import math
 import time
 
-def hello(name: str, description: str, color: str, max_speed: int, video: bool = True, private: bool = False) -> dict:
+def hello(name: str, description: str, color: str, max_speed: int, video: bool = True, private: bool = False, tts_url: str = "", video_url: str = "") -> dict:
     return {
         "type": "hello", "name": name, "description": description,
         "color": color, "maxWheelSpeed": max_speed,
@@ -20,10 +20,12 @@ def hello(name: str, description: str, color: str, max_speed: int, video: bool =
                         "pin": 0, "freqHz": 50, "cycleLen": 4096},
         "headlight": {"enabled": True, "initialOn": False},
         "laser": {"enabled": False},
-        "audio": {"ttsEnabled": True, "defaultEngine": "espeak", "defaultVoice": "en-us"},
+        "audio": {"outputSampleRate": 22320, "outputChannels": 1},
         "horn": {"enabled": True, "volume": 0.25, "sineGain": 1.0, "sawGain": 1.0,
                  "sampleRate": 22320, "channels": 1, "maxDuration": "2s"},
-        "media": {"rtspPort": 8554, "video": {"enabled": video, "profile": "custom"}},
+        "media": {"rtspPort": 8554, "video": {"enabled": video, "profile": "custom", "publishUrl": video_url},
+                  "tts": {"enabled": bool(tts_url), "profile": "custom", "streamUrl": tts_url},
+                  "audioCapture": {"enabled": False}, "audioPlayback": {"enabled": False}},
         "peripherals": [{"id": "cozmo", "name": "Cozmo", "controls": [
             {"id": "lift", "name": "Lift height (%)", "type": "slider", "min": 0, "max": 100},
             {"id": "camera_mode", "name": "Camera mode (Color / Grayscale)", "type": "button", "mode": "momentary"},

@@ -124,10 +124,15 @@ class Animation:
         self.synth_thread = threading.Thread(target=self.synth_loop,daemon=True,name="cozmo-synthesis")
         self.play_thread = threading.Thread(target=self.play_loop,daemon=True,name="cozmo-animation")
         self.wake = threading.Event()
+        self.stream_audio = deque(maxlen=12)
+        self.stream_thread = None
 
     def start(self):
         self.synth_thread.start()
         self.play_thread.start()
+        if getattr(self.robot, "tts_stream_url", ""):
+            self.stream_thread = threading.Thread(target=self.stream_loop, daemon=True, name="cozmo-tts-rtsp")
+            self.stream_thread.start()
 
     def speak(self,text,speed,engine,voice,pitch):
         with self.lock:
@@ -212,6 +217,62 @@ class Animation:
                     if proc.stdout:
                         proc.stdout.close()
 
+    def stream_loop(self):
+        # Keep the server's Opus track open across utterances. Decode to
+        # Cozmo's native 30 Hz mono PCM frames, without local synthesis.
+        while not self.stop.is_set():
+            proc = None
+            try:
+                proc = subprocess.Popen([
+                    "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
+                    "-rtsp_transport", "tcp", "-timeout", "5000000",
+                    "-i", self.robot.tts_stream_url, "-map", "0:a:0",
+                    "-vn", "-ac", "1", "-ar", "22320", "-f", "s16le", "pipe:1"],
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                pending = bytearray()
+                last_data = time.monotonic()
+                while not self.stop.is_set():
+                    if not select.select([proc.stdout], [], [], .1)[0]:
+                        if time.monotonic() - last_data > 10:
+                            raise RuntimeError("TTS stream timed out")
+                        continue
+                    chunk = os.read(proc.stdout.fileno(), 8192)
+                    if not chunk:
+                        raise RuntimeError("TTS stream ended")
+                    last_data = time.monotonic()
+                    pending.extend(chunk)
+                    while len(pending) >= 1488:
+                        pcm = bytes(pending[:1488])
+                        del pending[:1488]
+                        with self.lock:
+                            self.stream_audio.append(pcm)
+                            self.robot.last_tts_error = None
+            except Exception as exc:
+                if not self.stop.is_set():
+                    self.robot.last_tts_error = str(exc)[:180]
+                    LOG.debug("TTS RTSP reconnect: %s", exc)
+            finally:
+                if proc is not None:
+                    if proc.poll() is None:
+                        proc.kill()
+                    proc.wait()
+                    proc.stdout.close()
+                with self.lock:
+                    self.stream_audio.clear()
+            self.stop.wait(1)
+
+    def stream_frame(self):
+        if not self.stream_audio:
+            return None
+        pcm = self.stream_audio.popleft()
+        samples = struct.unpack("<744h", pcm)
+        # Fixed linear scaling retains the local speaker calibration without
+        # normalizing every frame (which would amplify idle noise).
+        gain = self.robot.tts_gain / 32768 * getattr(self.robot, "mrr_tts_gain", 1.0)
+        if not gain or not any(samples):
+            return None
+        return bytes(ulaw(max(-32768, min(32767, round(s * gain)))) for s in samples)
+
     def set_horn(self, waveform, freqs):
         with self.lock:
             self.horn = (waveform, tuple(freqs), time.monotonic()+2.0) if freqs else None
@@ -224,7 +285,7 @@ class Animation:
         if now >= deadline:
             self.horn = None
             return None
-        peak = self.robot.horn_gain
+        peak = min(32767, self.robot.horn_gain * getattr(self.robot, "mrr_horn_gain", 1.0))
         samples = []
         for i in range(744):
             t = (self.horn_index+i)/22320
@@ -251,10 +312,11 @@ class Animation:
                         self.backoffs += 1
                     else:
                         with self.lock:
+                            streamed = self.stream_frame()
                             sample = self.horn_frame(start)
                             is_horn = sample is not None
                             if sample is None:
-                                sample = self.audio.popleft() if self.audio else None
+                                sample = streamed if streamed is not None else (self.audio.popleft() if self.audio else None)
                             face,self.face = self.face,None
                         if sample is not None:
                             self.cli.conn.send(OutputAudio(samples=sample))
@@ -280,6 +342,8 @@ class Animation:
         self.wake.set()
         self.play_thread.join(timeout=1)
         self.synth_thread.join(timeout=1)
+        if self.stream_thread is not None:
+            self.stream_thread.join(timeout=2)
 
 
 if __name__ == "__main__" and "--synth-worker" in sys.argv:

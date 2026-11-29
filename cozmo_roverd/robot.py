@@ -87,6 +87,10 @@ class Robot:
         self.speaker_volume = speaker_volume
         self.tts_gain = tts_gain
         self.horn_gain = horn_gain
+        self.tts_stream_url = ""
+        self.mrr_tts_gain = 1.0
+        self.mrr_horn_gain = 1.0
+        self.mrr_forward_gain = 1.0
         self.last_tts = ""
         self.last_tts_error = None
         self._tts_transport_faulted = False
@@ -1048,7 +1052,10 @@ class Robot:
                 "tts_gain": self.tts_gain,
                 "horn_gain": self.horn_gain,
                 "audio_codec": "pycozmo",
-                "mrr_audio_levels_ignored": True,
+                "mrr_audio_levels_ignored": False,
+                "mrr_tts_gain": self.mrr_tts_gain,
+                "mrr_horn_gain": self.mrr_horn_gain,
+                "mrr_forward_gain": self.mrr_forward_gain,
                 "last_synthesis": anim.last_synthesis if anim else None,
                 "last_message": self.last_tts,
                 "last_error": self.last_tts_error,
@@ -1059,6 +1066,13 @@ class Robot:
                 "speaker_disabled_after_transport_failure": self._tts_transport_faulted,
                 "hardware_speech_enabled": anim is not None,
             }
+
+    def set_audio_levels(self, levels):
+        with self.lock:
+            for key, attr in (("ttsGain", "mrr_tts_gain"), ("hornGain", "mrr_horn_gain"),
+                              ("forwardGain", "mrr_forward_gain")):
+                if key in levels:
+                    setattr(self, attr, levels[key])
 
     def note_tts(self, text):
         message = " ".join(str(text).split())[:512]

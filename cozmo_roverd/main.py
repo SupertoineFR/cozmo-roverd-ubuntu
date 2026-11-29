@@ -10,6 +10,7 @@ import signal
 import threading
 import time
 from pathlib import Path
+from urllib.parse import urlsplit, quote
 import websockets
 from .config import load, rtsp_target, VIDEO_DEFAULTS, CAMERA_DEFAULTS
 from .preview import publish_preview, requested
@@ -84,6 +85,11 @@ class Bridge:
                 self.robot.battery.restore_voltage(saved)
         except (OSError, ValueError, TypeError) as exc:
             LOG.warning("Ignoring stored fuel gauge data: %s", exc)
+        host = urlsplit(config.server_url).hostname
+        if ":" in host:
+            host = f"[{host}]"
+        self.tts_url = f"rtsp://{host}:8554/{quote(config.name, safe='')}-tts"
+        self.robot.tts_stream_url = self.tts_url
         self.head_degrees = 10.0
         self._diag_last_sample = 0.0
         if self.publisher:
@@ -203,11 +209,8 @@ class Bridge:
             text = payload.get("text", "")
             if not isinstance(text, str):
                 raise ValueError("TTS text must be a string")
-            if payload.get("speak", False) is True:
-                self.robot.speak(text, engine=payload.get("engine"), voice=payload.get("voice"),
-                                 pitch=payload.get("pitch"), speed=payload.get("speed"))
-            else:
-                self.robot.note_tts(text)
+            # Audio is independently delivered by the server over RTSP.
+            self.robot.note_tts(text)
         elif cmd == "horn":
             payload = msg.get("horn")
             if not isinstance(payload, dict):
@@ -215,9 +218,12 @@ class Bridge:
             self.robot.horn(str(payload.get("action","")).lower(),
                             str(payload.get("waveform","")).lower(),payload.get("freqs",[]))
         elif cmd == "audioLevels":
-            # Cozmo audio calibration is local; acknowledge MRR gain updates
-            # without allowing them to alter either output level.
-            return
+            payload = msg.get("audioLevels")
+            if not isinstance(payload, dict):
+                raise ValueError("audioLevels payload missing")
+            levels = {key: max(0.0, min(4.0, finite(payload[key])))
+                      for key in ("hornGain", "ttsGain", "forwardGain") if key in payload}
+            self.robot.set_audio_levels(levels)
         elif cmd == "headlight":
             payload = msg.get("headlight")
             action = payload.get("action") if isinstance(payload, dict) else None
@@ -442,7 +448,7 @@ class Bridge:
         async for raw in ws:
             try:
                 msg = json.loads(raw)
-                if not isinstance(msg, dict) or not isinstance(msg.get("id"), str):
+                if not isinstance(msg, dict) or not isinstance(msg.get("id"), str) or not msg["id"]:
                     continue
                 rec = diagnostics.active()
                 if rec:
@@ -450,7 +456,7 @@ class Bridge:
                 # Prevent duplicate, unsolicited commands from changing hardware state.
                 error = None
                 try:
-                    if not self.hardware_ready.is_set():
+                    if not self.hardware_ready.is_set() and msg.get("type") not in ("tts", "audioLevels"):
                         raise RuntimeError("Cozmo temporarily disconnected; reconnecting")
                     await asyncio.to_thread(self.execute, msg)
                 except Exception as exc:
@@ -483,7 +489,8 @@ class Bridge:
                                               ping_timeout=8, max_size=1048576) as ws:
                     await ws.send(json.dumps(hello(
                         self.cfg.name, self.cfg.description, self.cfg.color,
-                        self.cfg.max_speed, self.cfg.video, self.cfg.private)))
+                        self.cfg.max_speed, self.cfg.video, self.cfg.private,
+                        tts_url=self.tts_url, video_url=rtsp_target(self.cfg))))
                     initial_state = self.current_state()
                     await ws.send(json.dumps(initial_state))
                     self.mrr_connected = True
