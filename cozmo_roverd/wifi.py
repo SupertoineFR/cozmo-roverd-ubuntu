@@ -21,6 +21,9 @@ class Wifi:
     def __init__(self, config: Config):
         self.cfg = config
         self.profile = f"{PROFILE}-{config.interface}"
+        self.on_missing_ap = None
+        self.should_stop = lambda: False
+        self._missing_since = None
 
     def verify(self):
         kind = nm("-g", "GENERAL.TYPE", "device", "show", self.cfg.interface)
@@ -104,6 +107,35 @@ class Wifi:
         if int(mtu_path.read_text()) != COZMO_MTU:
             raise RuntimeError("Could not apply Cozmo MTU 1500")
 
+    def ap_visible(self):
+        """Return True/False only after a successful scan; None on failure."""
+        try:
+            self.verify()
+            ssids = nm("-t", "--escape", "no", "-f", "SSID", "device", "wifi",
+                       "list", "ifname", self.cfg.interface, "--rescan", "yes",
+                       timeout=25)
+            return self.cfg.ssid in ssids.splitlines()
+        except Exception:
+            return None
+
+    def check_missing_ap(self):
+        if self.on_missing_ap is None or self.should_stop():
+            return
+        visible = self.ap_visible()
+        now = time.monotonic()
+        if visible is not False:
+            # A failed scan or visible AP is not evidence of absence.
+            self._missing_since = None
+            return
+        if self._missing_since is None:
+            self._missing_since = now
+        elif now - self._missing_since >= 180:
+            # At most one attempt per three minutes of confirmed absence,
+            # including when Home Assistant is unreachable.
+            self._missing_since = now
+            if not self.should_stop() and not self.active():
+                self.on_missing_ap()
+
     def wait(self):
         """Re-use an existing Cozmo association; don't bounce a working link.
 
@@ -111,19 +143,23 @@ class Wifi:
         the adapter is already attached. Reissuing it on every PyCozmo
         recovery can itself prevent the robot from reconnecting.
         """
-        while True:
+        while not self.should_stop():
             try:
                 if self.active():
                     self.disconnect_other_cozmo_profiles()
                     self.ensure_mtu()
+                    self._missing_since = None
                     LOG.info("Reusing active Cozmo Wi-Fi association on %s", self.cfg.interface)
                     return
                 self.connect()
                 self.ensure_mtu()
+                self._missing_since = None
                 return
             except Exception as exc:
                 LOG.warning("Cozmo Wi-Fi unavailable: %s; retry in 3 seconds", exc)
+                self.check_missing_ap()
                 time.sleep(3)
+        raise RuntimeError("Cozmo Wi-Fi wait stopped")
 
     def active(self) -> bool:
         try:

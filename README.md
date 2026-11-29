@@ -294,3 +294,7 @@ python3 -m venv .venv
 - If Cozmo drops its hotspot, restore it on the robot and the service retries connection.
 
 Security: Cozmo Wi-Fi credentials are stored in root-owned `/etc/cozmo-roverd.toml`; don't commit real credentials. The service intentionally runs as root so NetworkManager can activate the dedicated interface; it must be installed only on a trusted Linux host.
+
+### Missing Cozmo Wi-Fi recovery
+
+When Home Assistant dock power control (channel reroll) is enabled, the bridge also checks for the configured Cozmo SSID after failed Wi-Fi connection attempts. After three minutes of continuous confirmed absence, it cycles the dock switch (off for three seconds, then on), or turns it on if already off. It waits another three minutes before attempting recovery again. A visible SSID or failed scan resets the absence timer. This does not require a live robot session or fresh dock telemetry, and never sends the robot a shutdown command.

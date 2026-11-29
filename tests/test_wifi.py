@@ -57,3 +57,30 @@ def test_activation_is_bounded_and_keeps_device_autoconnect_disabled(monkeypatch
     assert (("--wait", "20", "connection", "up",
              manager.profile, "ifname", "wlan2"), {"timeout": 25}) in commands
     assert (("device", "set", "wlan2", "autoconnect", "no"), {}) in commands
+
+
+def test_missing_ap_cycles_only_after_three_minutes(monkeypatch):
+    manager = wifi.Wifi(config())
+    now = [0]
+    cycles = []
+    manager.on_missing_ap = lambda: cycles.append(now[0])
+    monkeypatch.setattr(manager, "active", lambda: False)
+    monkeypatch.setattr(manager, "ap_visible", lambda: False)
+    monkeypatch.setattr(wifi.time, "monotonic", lambda: now[0])
+    for moment in (0, 60, 179, 180, 181, 359, 360):
+        now[0] = moment
+        manager.check_missing_ap()
+    assert cycles == [180, 360]
+
+
+def test_visible_or_unknown_ap_resets_absence_timer(monkeypatch):
+    manager = wifi.Wifi(config())
+    cycles = []
+    manager.on_missing_ap = lambda: cycles.append(1)
+    monkeypatch.setattr(manager, "active", lambda: False)
+    for moment, visible in ((0, False), (179, True), (180, False),
+                            (359, None), (360, False), (539, False)):
+        monkeypatch.setattr(manager, "ap_visible", lambda: visible)
+        monkeypatch.setattr(wifi.time, "monotonic", lambda: moment)
+        manager.check_missing_ap()
+    assert not cycles

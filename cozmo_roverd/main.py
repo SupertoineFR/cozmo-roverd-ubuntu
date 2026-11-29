@@ -57,6 +57,9 @@ class Bridge:
                                      config.home_assistant_token,
                                      config.home_assistant_switch)
                            if config.channel_reroll_enabled else None)
+        self.wifi.should_stop = self.stop_event.is_set
+        if self.dock_power is not None:
+            self.wifi.on_missing_ap = self._recover_missing_wifi
         self.channel_actual = None
         self.channel_status = "disabled" if self.dock_power is None else "waiting_for_wifi"
         self.channel_attempts = 0
@@ -528,6 +531,21 @@ class Bridge:
                 await asyncio.wait_for(self.stop_event.wait(), timeout=3)
             except asyncio.TimeoutError:
                 pass
+
+    def _recover_missing_wifi(self):
+        # Called only by the Wi-Fi wait worker, not concurrently with the
+        # channel-reroll inspection or normal hardware operation.
+        if self.stop_event.is_set() or self._reroll_active:
+            return
+        LOG.warning("Cozmo AP missing for three minutes; recovering dock power")
+        try:
+            if self.dock_power.state() == "off":
+                self.dock_power.set_power(True)
+            else:
+                self.dock_power.cycle()
+            LOG.info("Dock power restored; waiting for Cozmo AP")
+        except Exception:
+            LOG.exception("Dock power recovery failed; will retry after another absence interval")
 
     def _camera_link_active(self, now):
         """A recent live PyCozmo frame is positive evidence of an active link."""
