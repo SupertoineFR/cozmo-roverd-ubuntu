@@ -32,7 +32,7 @@ verification when a reroll is running.
 
 The setup UI validates data, keeps existing passwords when appropriate, writes `/etc/cozmo-roverd.toml` atomically with 0600 permissions and maintains a `.bak` copy, enables the rover service, and restarts it with the new settings. Service controls are on Overview; diagnostics and logs are separate. The dashboard uses server-measured telemetry freshness to avoid presenting old robot data as live.
 
-To upgrade an existing installation, `git pull` then rerun `sudo bash install-fedora.sh`. Existing configuration is preserved. You do **not** have to manually edit the TOML. The web UI uses the same configuration file as the daemon.
+To upgrade an existing installation, `git pull` then rerun `sudo bash install-fedora.sh`. Existing configuration is preserved. A git pull and service restart alone do not update the installed Python package. You do **not** have to manually edit the TOML. The web UI uses the same configuration file as the daemon.
 
 The setup page listens on `0.0.0.0:8765` and does not change MRR itself. **There is no authentication or encryption**: anyone who can reach this port can change robot networking and restart the service. Keep port 8765 on a trusted LAN and do not forward it onto the internet.
 
