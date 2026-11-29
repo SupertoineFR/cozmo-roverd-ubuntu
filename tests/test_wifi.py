@@ -57,3 +57,4 @@ def test_activation_is_bounded_and_keeps_device_autoconnect_disabled(monkeypatch
     assert (("--wait", "20", "connection", "up",
              manager.profile, "ifname", "wlan2"), {"timeout": 25}) in commands
     assert (("device", "set", "wlan2", "autoconnect", "no"), {}) in commands
+

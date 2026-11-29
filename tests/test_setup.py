@@ -189,3 +189,17 @@ def test_description_optional_and_blank_stays_blank(tmp_path):
         setup.write_config(str(target), result)
         from cozmo_roverd.config import load
         assert load(str(target)).description == ""
+
+
+def test_new_rover_port_migrates_legacy_urls(tmp_path):
+    from cozmo_roverd.config import normalize_server_url, load
+    assert normalize_server_url("ws://localhost:8080/rover") == "ws://localhost:65037/rover"
+    assert normalize_server_url("ws://[::1]/rover/") == "ws://[::1]:65037/rover"
+    assert normalize_server_url("ws://localhost:65037/rover") == "ws://localhost:65037/rover"
+    target = tmp_path / "config.toml"
+    target.write_text('[rover]\\nname="test"\\nserver_url="ws://localhost:8080/rover"\\n[wifi]\\ninterface="wlan1"\\n'.replace('\\n', '\n'))
+    assert load(str(target)).server_url == "ws://localhost:65037/rover"
+    assert setup.public_config(str(target))["server_url"] == "ws://localhost:65037/rover"
+    with patch.object(setup.socket, "create_connection") as connect:
+        assert setup.server_probe("ws://localhost:8080/rover")["reachable"]
+        connect.assert_called_once_with(("localhost", 65037), timeout=3)

@@ -10,6 +10,7 @@ import signal
 import threading
 import time
 from pathlib import Path
+from urllib.parse import urlsplit, quote
 import websockets
 from .config import load, rtsp_target, VIDEO_DEFAULTS, CAMERA_DEFAULTS
 from .preview import publish_preview, requested
@@ -52,10 +53,19 @@ class Bridge:
         self.last_state_sent = 0.0
         self.loop = asyncio.get_running_loop()
         self.wifi = Wifi(config)
-        self.dock_power = (DockPower(config.home_assistant_url,
-                                     config.home_assistant_token,
-                                     config.home_assistant_switch)
-                           if config.channel_reroll_enabled else None)
+        self.recovery_power = (DockPower(config.home_assistant_url,
+                                         config.home_assistant_token,
+                                         config.home_assistant_switch)
+                               if config.home_assistant_url and config.home_assistant_token
+                               and config.home_assistant_switch else None)
+        self.dock_power = self.recovery_power if config.channel_reroll_enabled else None
+        self.wifi.should_stop = self.stop_event.is_set
+        self.recovery_status = "idle" if self.recovery_power else "not_configured"
+        self.recovery_error = None
+        self.recovery_attempts = 0
+        self.recovery_next_at = 0.0
+        self.recovery_outage = None
+        self.recovery_in_progress = asyncio.Event()
         self.channel_actual = None
         self.channel_status = "disabled" if self.dock_power is None else "waiting_for_wifi"
         self.channel_attempts = 0
@@ -84,6 +94,11 @@ class Bridge:
                 self.robot.battery.restore_voltage(saved)
         except (OSError, ValueError, TypeError) as exc:
             LOG.warning("Ignoring stored fuel gauge data: %s", exc)
+        host = urlsplit(config.server_url).hostname
+        if ":" in host:
+            host = f"[{host}]"
+        self.tts_url = f"rtsp://{host}:8554/{quote(config.name, safe='')}-tts"
+        self.robot.tts_stream_url = self.tts_url
         self.head_degrees = 10.0
         self._diag_last_sample = 0.0
         if self.publisher:
@@ -203,11 +218,8 @@ class Bridge:
             text = payload.get("text", "")
             if not isinstance(text, str):
                 raise ValueError("TTS text must be a string")
-            if payload.get("speak", False) is True:
-                self.robot.speak(text, engine=payload.get("engine"), voice=payload.get("voice"),
-                                 pitch=payload.get("pitch"), speed=payload.get("speed"))
-            else:
-                self.robot.note_tts(text)
+            # Audio is independently delivered by the server over RTSP.
+            self.robot.note_tts(text)
         elif cmd == "horn":
             payload = msg.get("horn")
             if not isinstance(payload, dict):
@@ -215,9 +227,12 @@ class Bridge:
             self.robot.horn(str(payload.get("action","")).lower(),
                             str(payload.get("waveform","")).lower(),payload.get("freqs",[]))
         elif cmd == "audioLevels":
-            # Cozmo audio calibration is local; acknowledge MRR gain updates
-            # without allowing them to alter either output level.
-            return
+            payload = msg.get("audioLevels")
+            if not isinstance(payload, dict):
+                raise ValueError("audioLevels payload missing")
+            levels = {key: max(0.0, min(4.0, finite(payload[key])))
+                      for key in ("hornGain", "ttsGain", "forwardGain") if key in payload}
+            self.robot.set_audio_levels(levels)
         elif cmd == "headlight":
             payload = msg.get("headlight")
             action = payload.get("action") if isinstance(payload, dict) else None
@@ -442,7 +457,7 @@ class Bridge:
         async for raw in ws:
             try:
                 msg = json.loads(raw)
-                if not isinstance(msg, dict) or not isinstance(msg.get("id"), str):
+                if not isinstance(msg, dict) or not isinstance(msg.get("id"), str) or not msg["id"]:
                     continue
                 rec = diagnostics.active()
                 if rec:
@@ -450,7 +465,7 @@ class Bridge:
                 # Prevent duplicate, unsolicited commands from changing hardware state.
                 error = None
                 try:
-                    if not self.hardware_ready.is_set():
+                    if not self.hardware_ready.is_set() and msg.get("type") not in ("tts", "audioLevels"):
                         raise RuntimeError("Cozmo temporarily disconnected; reconnecting")
                     await asyncio.to_thread(self.execute, msg)
                 except Exception as exc:
@@ -483,7 +498,8 @@ class Bridge:
                                               ping_timeout=8, max_size=1048576) as ws:
                     await ws.send(json.dumps(hello(
                         self.cfg.name, self.cfg.description, self.cfg.color,
-                        self.cfg.max_speed, self.cfg.video, self.cfg.private)))
+                        self.cfg.max_speed, self.cfg.video, self.cfg.private,
+                        tts_url=self.tts_url, video_url=rtsp_target(self.cfg))))
                     initial_state = self.current_state()
                     await ws.send(json.dumps(initial_state))
                     self.mrr_connected = True
@@ -522,6 +538,76 @@ class Bridge:
             except asyncio.TimeoutError:
                 pass
 
+    async def _dock_recovery_tick(self):
+        """Recover a prolonged hardware outage independently of Wi-Fi retries.
+
+        A live robot or channel inspection must never be interrupted.
+        The existing hardware outage clock also drives MRR's countdown.
+        """
+        if self.recovery_power is None:
+            self.recovery_status = "not_configured"
+            return
+        since = self._hardware_offline_since
+        if self.hardware_ready.is_set() or since is None:
+            self.recovery_status = "idle"
+            self.recovery_outage = None
+            self.recovery_next_at = 0.0
+            self.recovery_error = None
+            return
+        if self.recovery_outage != since:
+            self.recovery_outage = since
+            self.recovery_next_at = since + 180
+            self.recovery_error = None
+        if (self._reroll_active or getattr(self.robot, "ready", False)
+                or self.hardware_stage in ("connecting_robot", "channel_inspecting_dock", "cleaning_up")):
+            self.recovery_status = "live_robot_session"
+            return
+        if time.monotonic() < self.recovery_next_at:
+            self.recovery_status = "waiting"
+            return
+        if self.stop_event.is_set():
+            return
+        # The hardware supervisor is still trying to establish a usable
+        # session. Do not gate recovery on NetworkManager scan results,
+        # which may be stale or fail during association.
+        self.recovery_in_progress.set()
+        self.recovery_status = "cycling_dock_power"
+        self.recovery_attempts += 1
+        LOG.warning("Cozmo hardware unavailable for %.0fs; dock power recovery attempt %d",
+                    time.monotonic() - since, self.recovery_attempts)
+        def cycle():
+            if self.recovery_power.state() == "off":
+                self.recovery_power.set_power(True)
+            else:
+                self.recovery_power.cycle()
+        task = asyncio.create_task(asyncio.to_thread(cycle))
+        try:
+            await asyncio.shield(task)
+            self.recovery_error = None
+            self.recovery_status = "waiting_after_cycle"
+            LOG.info("Dock power restored; waiting for Cozmo")
+        except asyncio.CancelledError:
+            await asyncio.gather(task, return_exceptions=True)
+            raise
+        except Exception as exc:
+            self.recovery_error = str(exc)[:180]
+            self.recovery_status = "error"
+            LOG.exception("Dock power recovery failed")
+        finally:
+            self.recovery_next_at = time.monotonic() + 180
+            self.recovery_in_progress.clear()
+
+    async def _dock_recovery(self):
+        LOG.info("Dock outage recovery %s (180 seconds)",
+                 "enabled" if self.recovery_power else "not configured")
+        while not self.stop_event.is_set():
+            await self._dock_recovery_tick()
+            await asyncio.sleep(1)
+
+    async def _wait_for_dock_recovery(self):
+        while self.recovery_in_progress.is_set():
+            await asyncio.sleep(.2)
+
     def _camera_link_active(self, now):
         """A recent live PyCozmo frame is positive evidence of an active link."""
         publisher = self.publisher
@@ -532,6 +618,13 @@ class Bridge:
     def channel_state(self):
         return {
             "enabled": self.dock_power is not None,
+            "wifi_recovery_enabled": getattr(self, "recovery_power", None) is not None,
+            "wifi_recovery_status": getattr(self, "recovery_status", "idle"),
+            "wifi_recovery_elapsed_seconds": (max(0, int(time.monotonic() - self._hardware_offline_since))
+                if getattr(self, "_hardware_offline_since", None) is not None else 0),
+            "wifi_recovery_attempts": getattr(self, "recovery_attempts", 0),
+            "wifi_recovery_retry_seconds": max(0, math.ceil(getattr(self, "recovery_next_at", 0) - time.monotonic())),
+            "wifi_recovery_error": getattr(self, "recovery_error", None),
             "target": self.cfg.channel_target if self.dock_power else None,
             "actual": self.channel_actual,
             "status": self.channel_status,
@@ -684,6 +777,7 @@ class Bridge:
                 return
             # Wi-Fi association must complete again before any new inspection.
             await asyncio.to_thread(self.wifi.wait)
+            await self._wait_for_dock_recovery()
         raise asyncio.CancelledError()
 
     async def _connect_checked_robot(self):
@@ -733,6 +827,7 @@ class Bridge:
                 if diagnostics.active():
                     diagnostics.active().event("hardware_stage", stage=self.hardware_stage)
                 await asyncio.to_thread(self.wifi.wait)
+                await self._wait_for_dock_recovery()
                 if not await self._connect_checked_robot():
                     break
                 self.hardware_stage = "online"
@@ -761,7 +856,7 @@ class Bridge:
                         break
                     now = time.monotonic()
                     if now - last_wifi_check >= 2.0:
-                        if self.wifi.active():
+                        if await asyncio.to_thread(self.wifi.active):
                             wifi_misses = 0
                         else:
                             wifi_misses += 1
@@ -905,7 +1000,8 @@ class Bridge:
         if self.publisher: self.publisher.start()
         tasks = [asyncio.create_task(self._hardware()), asyncio.create_task(self._mrr()),
                  asyncio.create_task(self._telemetry_file()),
-                 asyncio.create_task(self._preview_worker())]
+                 asyncio.create_task(self._preview_worker()),
+                 asyncio.create_task(self._dock_recovery())]
         if self.config_path:
             tasks.append(asyncio.create_task(self._video_config_worker()))
         # Maintain independent cadences rather than one serial 50ms loop.

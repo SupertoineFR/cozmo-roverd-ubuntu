@@ -297,30 +297,11 @@ def test_wire_decoded_face_diagnostics_show_more_than_a_dot():
 
 
 
-def test_tts_transport_stall_disables_further_speaker_attempts_but_keeps_last_message():
-    import pytest
-    robot = robot_with_face()
-    robot.mark_speech_unstable("Audio ACKs stopped")
-    robot.note_tts("I still want this text visible")
-    assert robot.last_tts == "I still want this text visible"
-    assert robot._tts_transport_faulted
-    with pytest.raises(RuntimeError, match="speech disabled"):
-        robot.speak("No repeat attempt")
-    assert len(robot.client.images) >= 1
-
-
-
-
-
-def test_hardware_tts_disabled_without_touching_camera_or_speaker():
-    import pytest
+def test_tts_metadata_does_not_require_local_synthesis():
     robot = robot_with_face()
     robot.note_tts("Hello from the controller")
-    with pytest.raises(RuntimeError, match="speech disabled"):
-        robot.speak("Hello from the controller")
     assert robot.last_tts == "Hello from the controller"
-    assert robot.client.images
-    assert "speech disabled" in robot.last_tts_error.lower()
+    assert not hasattr(robot, "speak")
 
 
 def test_static_face_uses_upstream_packet_order_without_30hz_loop():

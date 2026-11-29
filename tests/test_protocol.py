@@ -49,3 +49,10 @@ def test_ack_rejection():
 def test_docked_state_never_declares_movement_locked():
     s = state(docked=True, charging=True)["state"]
     assert s["dockingStatus"]["movementLocked"] is False
+
+
+def test_server_tts_media_advertisement():
+    h = hello("cozmo", "Cozmo", "#ffffff", 100, tts_url="rtsp://mrr:8554/cozmo-tts")
+    assert h["media"]["tts"]["enabled"] is True
+    assert h["media"]["tts"]["streamUrl"] == "rtsp://mrr:8554/cozmo-tts"
+    assert "defaultEngine" not in h["audio"]

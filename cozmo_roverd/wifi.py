@@ -21,6 +21,7 @@ class Wifi:
     def __init__(self, config: Config):
         self.cfg = config
         self.profile = f"{PROFILE}-{config.interface}"
+        self.should_stop = lambda: False
 
     def verify(self):
         kind = nm("-g", "GENERAL.TYPE", "device", "show", self.cfg.interface)
@@ -111,7 +112,7 @@ class Wifi:
         the adapter is already attached. Reissuing it on every PyCozmo
         recovery can itself prevent the robot from reconnecting.
         """
-        while True:
+        while not self.should_stop():
             try:
                 if self.active():
                     self.disconnect_other_cozmo_profiles()
@@ -124,6 +125,7 @@ class Wifi:
             except Exception as exc:
                 LOG.warning("Cozmo Wi-Fi unavailable: %s; retry in 3 seconds", exc)
                 time.sleep(3)
+        raise RuntimeError("Cozmo Wi-Fi wait stopped")
 
     def active(self) -> bool:
         try:

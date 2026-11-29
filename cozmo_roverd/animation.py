@@ -1,16 +1,9 @@
 """Bounded, connection-local animation playback and reliable recovery."""
 import logging
-import hashlib
 import math
-import json
 import os
-import re
 import select
-import signal
 import struct
-import sys
-import tempfile
-from pathlib import Path
 import subprocess
 import threading
 import time
@@ -50,167 +43,82 @@ def ulaw(sample):
     # Verified by the controlled hardware encoder A/B test.
     return u_law_encoding(sample) & 255
 
-def synthesize(text, speed=1.0, gain_peak=9000, engine="espeak", voice="", pitch=0):
-    with tempfile.TemporaryDirectory(prefix="cozmo-tts-") as tmp:
-        path = str(Path(tmp)/"speech.wav")
-        if engine == "espeak":
-            args = ["espeak-ng","--stdout","-s",str(round(145*speed)),
-                    "-p",str(int(pitch) if pitch else 50),"-v",voice or "en-us","--",text]
-            wav = subprocess.run(args,capture_output=True,check=True,timeout=40).stdout
-        elif engine == "flite":
-            args = ["flite","-voice",voice or "slt","-t",text,"-o",path]
-            subprocess.run(args,capture_output=True,check=True,timeout=40)
-            wav = Path(path).read_bytes()
-        elif engine == "google":
-            subprocess.run([sys.executable,"-m","cozmo_roverd.chromegtts",
-                "--text="+text,"--voice="+(voice or "tpf"),"--pitch="+str(pitch or 1),
-                "--speed="+str(speed),"--output="+path],capture_output=True,check=True,timeout=40)
-            wav = Path(path).read_bytes()
-        else:
-            raise ValueError("Unsupported TTS engine")
-    pcm = subprocess.run(["ffmpeg","-hide_banner","-loglevel","error","-i","pipe:0",
-                          "-f","s16le","-ac","1","-ar","22320","pipe:1"],
-                         input=wav,capture_output=True,check=True,timeout=20).stdout
-    pcm += bytes((-len(pcm))%1488)
-    samples = struct.unpack("<%dh"%(len(pcm)//2),pcm)
-    peak = max(map(abs,samples),default=0)
-    scale = gain_peak/peak if peak else 0
-    encoded = bytes(ulaw(round(x*scale)) for x in samples)
-    return deque(encoded[i:i+744] for i in range(0,len(encoded),744))
-
-def speech_chunks(text, limit=120):
-    # Prefer sentence/clause boundaries, then whitespace, never truncate.
-    remaining = text.strip()
-    while remaining:
-        if len(remaining) <= limit:
-            yield remaining
-            break
-        prefix = remaining[:limit+1]
-        boundaries = [m.end() for m in re.finditer(r"[.!?;,:](?=\s)", prefix)]
-        cut = max(boundaries, default=0)
-        if cut < 25:
-            cut = prefix.rfind(" ")
-        if cut <= 0:
-            cut = limit
-        yield remaining[:cut].strip()
-        remaining = remaining[cut:].lstrip()
-
-
-def synthesis_worker():
-    # Dedicated process: neither synthesis nor Python encoding holds the
-    # bridge's GIL. Child engines and FFmpeg inherit the reduced priority.
-    os.nice(10)
-    text,speed,gain,engine,voice,pitch = json.loads(sys.stdin.read())
-    for chunk in speech_chunks(text):
-        for frame in synthesize(chunk,speed,gain,engine,voice,pitch):
-            sys.stdout.buffer.write(frame)
-        sys.stdout.buffer.flush()
-
-
 class Animation:
     def __init__(self, robot, cli):
         self.robot, self.cli = robot, cli
         self.lock = threading.Lock()
         self.stop = threading.Event()
-        self.audio = deque()
-        self.request = None
-        self.generation = 0
         self.horn = None
         self.horn_index = 0
         self.face = None
         self.frames = 0
-        self.last_synthesis = None
         self.backoffs = 0
-        self.synth_thread = threading.Thread(target=self.synth_loop,daemon=True,name="cozmo-synthesis")
         self.play_thread = threading.Thread(target=self.play_loop,daemon=True,name="cozmo-animation")
-        self.wake = threading.Event()
+        self.stream_audio = deque(maxlen=12)
+        self.stream_thread = None
 
     def start(self):
-        self.synth_thread.start()
         self.play_thread.start()
+        if getattr(self.robot, "tts_stream_url", ""):
+            self.stream_thread = threading.Thread(target=self.stream_loop, daemon=True, name="cozmo-tts-rtsp")
+            self.stream_thread.start()
 
-    def speak(self,text,speed,engine,voice,pitch):
-        with self.lock:
-            self.generation += 1
-            self.request = (self.generation,text,speed,self.robot.tts_gain,engine,voice,pitch)
-            self.audio.clear()
-            self.last_synthesis = None
-            self.robot.last_tts_frames = 0
-        self.wake.set()
-
-    def synth_loop(self):
+    def stream_loop(self):
+        # Keep the server's Opus track open across utterances. Decode to
+        # Cozmo's native 30 Hz mono PCM frames, without local synthesis.
         while not self.stop.is_set():
-            self.wake.wait(.2)
-            self.wake.clear()
-            with self.lock:
-                req,self.request = self.request,None
-            if req is None:
-                continue
-            generation,text,speed,gain_peak,engine,voice,pitch = req
             proc = None
-            digest = hashlib.sha256()
-            count = 0
             try:
-                with tempfile.TemporaryFile() as errors:
-                    proc = subprocess.Popen(
-                        [sys.executable,"-m","cozmo_roverd.animation","--synth-worker"],
-                        stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=errors,
-                        start_new_session=True)
-                    proc.stdin.write(json.dumps([text,speed,gain_peak,engine,voice,pitch]).encode())
-                    proc.stdin.close()
-                    pending = bytearray()
-                    eof = False
-                    while not self.stop.is_set():
+                proc = subprocess.Popen([
+                    "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
+                    "-rtsp_transport", "tcp", "-timeout", "5000000",
+                    "-i", self.robot.tts_stream_url, "-map", "0:a:0",
+                    "-vn", "-ac", "1", "-ar", "22320", "-f", "s16le", "pipe:1"],
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                pending = bytearray()
+                last_data = time.monotonic()
+                while not self.stop.is_set():
+                    if not select.select([proc.stdout], [], [], .1)[0]:
+                        if time.monotonic() - last_data > 10:
+                            raise RuntimeError("TTS stream timed out")
+                        continue
+                    chunk = os.read(proc.stdout.fileno(), 8192)
+                    if not chunk:
+                        raise RuntimeError("TTS stream ended")
+                    last_data = time.monotonic()
+                    pending.extend(chunk)
+                    while len(pending) >= 1488:
+                        pcm = bytes(pending[:1488])
+                        del pending[:1488]
                         with self.lock:
-                            if generation != self.generation:
-                                break
-                            room = 60-len(self.audio)
-                            if room and len(pending)>=744:
-                                frame = bytes(pending[:744])
-                                del pending[:744]
-                                self.audio.append(frame)
-                                digest.update(frame)
-                                count += 1
-                                self.robot.last_tts_frames = count
-                                self.last_synthesis = {"engine":engine,"voice":voice,
-                                    "codec":"pycozmo","peak":gain_peak,
-                                    "encoded_sha256":digest.hexdigest(),"frames":count,
-                                    "streaming":True,"complete":False}
-                                self.robot.last_tts_error = None
-                                continue
-                        if eof:
-                            if pending:
-                                raise RuntimeError("Incomplete audio frame")
-                            if proc.wait(timeout=2):
-                                errors.seek(0)
-                                raise RuntimeError(errors.read().decode(errors="replace")[-180:])
-                            with self.lock:
-                                if generation == self.generation and self.last_synthesis:
-                                    self.last_synthesis["complete"] = True
-                            break
-                        if room <= 0:
-                            self.stop.wait(.02)
-                            continue
-                        if select.select([proc.stdout],[],[],.1)[0]:
-                            data = os.read(proc.stdout.fileno(),744*min(room,8))
-                            if data:
-                                pending.extend(data)
-                            else:
-                                eof = True
+                            self.stream_audio.append(pcm)
+                            self.robot.last_tts_frames += 1
+                            self.robot.last_tts_error = None
             except Exception as exc:
-                if generation == self.generation and not self.stop.is_set():
+                if not self.stop.is_set():
                     self.robot.last_tts_error = str(exc)[:180]
-                LOG.warning("Speech synthesis failed: %s",exc)
+                    LOG.debug("TTS RTSP reconnect: %s", exc)
             finally:
                 if proc is not None:
                     if proc.poll() is None:
-                        try:
-                            os.killpg(proc.pid,signal.SIGKILL)
-                        except ProcessLookupError:
-                            pass
+                        proc.kill()
                     proc.wait()
-                    if proc.stdout:
-                        proc.stdout.close()
+                    proc.stdout.close()
+                with self.lock:
+                    self.stream_audio.clear()
+            self.stop.wait(1)
+
+    def stream_frame(self):
+        if not self.stream_audio:
+            return None
+        pcm = self.stream_audio.popleft()
+        samples = struct.unpack("<744h", pcm)
+        # Fixed linear scaling retains the local speaker calibration without
+        # normalizing every frame (which would amplify idle noise).
+        gain = self.robot.tts_gain / 32768 * getattr(self.robot, "mrr_tts_gain", 1.0)
+        if not gain or not any(samples):
+            return None
+        return bytes(ulaw(max(-32768, min(32767, round(s * gain)))) for s in samples)
 
     def set_horn(self, waveform, freqs):
         with self.lock:
@@ -224,7 +132,7 @@ class Animation:
         if now >= deadline:
             self.horn = None
             return None
-        peak = self.robot.horn_gain
+        peak = min(32767, self.robot.horn_gain * getattr(self.robot, "mrr_horn_gain", 1.0))
         samples = []
         for i in range(744):
             t = (self.horn_index+i)/22320
@@ -251,10 +159,11 @@ class Animation:
                         self.backoffs += 1
                     else:
                         with self.lock:
+                            streamed = self.stream_frame()
                             sample = self.horn_frame(start)
                             is_horn = sample is not None
                             if sample is None:
-                                sample = self.audio.popleft() if self.audio else None
+                                sample = streamed
                             face,self.face = self.face,None
                         if sample is not None:
                             self.cli.conn.send(OutputAudio(samples=sample))
@@ -279,8 +188,6 @@ class Animation:
         self.stop.set()
         self.wake.set()
         self.play_thread.join(timeout=1)
-        self.synth_thread.join(timeout=1)
+        if self.stream_thread is not None:
+            self.stream_thread.join(timeout=2)
 
-
-if __name__ == "__main__" and "--synth-worker" in sys.argv:
-    synthesis_worker()

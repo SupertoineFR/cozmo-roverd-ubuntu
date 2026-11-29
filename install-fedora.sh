@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # Do not request ffmpeg-free alongside RPM Fusion's ffmpeg: the packages conflict.
 # Preserve the host's existing FFmpeg installation and its encoders.
-dnf install -y python3 python3-pip python3-devel gcc git NetworkManager libva-intel-driver libva-utils espeak-ng flite curl unzip xz dejavu-sans-fonts
+dnf install -y python3 python3-pip python3-devel gcc git NetworkManager libva-intel-driver libva-utils dejavu-sans-fonts
 if ! command -v ffmpeg >/dev/null 2>&1; then
   echo "FFmpeg not found; installing a Fedora-compatible build..."
   if ! dnf install -y ffmpeg; then
@@ -17,14 +17,13 @@ encoder_list="$(ffmpeg -hide_banner -encoders 2>/dev/null || true)"
 if ! grep -Eq 'libx264|libopenh264|h264_vaapi' <<< "$encoder_list"; then
   echo "Warning: FFmpeg lists no H.264 encoder. Video diagnostics in the service will explain further." >&2
 fi
-if ! bash "$ROOT/scripts/setup-tts.sh"; then
-  echo "Warning: Chrome Google TTS setup failed; eSpeak and Flite remain available." >&2
-fi
 install -d /opt/cozmo-roverd
 # Install from the working checkout; do not overwrite user config on upgrades.
 python3 -m venv /opt/cozmo-roverd/.venv
 /opt/cozmo-roverd/.venv/bin/pip install --upgrade pip setuptools wheel
 /opt/cozmo-roverd/.venv/bin/pip install "$ROOT"
+# Explicitly replace the application even when its package version is unchanged.
+/opt/cozmo-roverd/.venv/bin/pip install --force-reinstall --no-deps "$ROOT"
 # Replace upstream dependency with the pinned, source-patched build.
 bash "$ROOT/scripts/install-patched-pycozmo.sh" /opt/cozmo-roverd/.venv/bin/python
 if [[ ! -e /etc/cozmo-roverd.toml ]]; then

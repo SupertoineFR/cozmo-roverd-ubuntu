@@ -84,10 +84,10 @@ def test_dock_assist_and_cancel(bridge):
     assert bridge.robot.calls[-2:] == [("assist_docking",), ("cancel_docking",)]
 
 
-def test_tts_records_text_but_never_attempts_hardware_speaker(bridge):
-    with pytest.raises(RuntimeError, match="speech disabled"):
-        bridge.execute({"id": "s1", "type": "tts",
-                        "tts": {"speak": True, "text": "Hi"}})
+def test_tts_is_server_metadata_only(bridge):
+    bridge.execute({"id": "s1", "type": "tts",
+                    "tts": {"speak": True, "serverGenerated": True, "text": "Hi",
+                            "engine": "opentv", "options": {"voice": "Peter (en)"}}})
     assert bridge.robot.calls == [("note_tts", "Hi")]
     bridge.execute({"id": "s2", "type": "drive",
                     "driveDirect": {"left": 50, "right": -50}})

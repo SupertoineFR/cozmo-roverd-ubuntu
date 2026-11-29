@@ -4,7 +4,7 @@ name = "cozmo"
 description = "Cozmo"
 color = "#3ba8ff"
 private = false
-server_url = "ws://YOUR-MRR-SERVER:8080/rover"
+server_url = "ws://YOUR-MRR-SERVER:65037/rover"
 max_speed = 250
 
 [wifi]
