@@ -133,6 +133,21 @@ class Wifi:
         except Exception:
             return False
 
+    def link_state(self):
+        """Physical association, independent of NetworkManager profile activation."""
+        try:
+            result = subprocess.run(["iw", "dev", self.cfg.interface, "link"],
+                                    capture_output=True, text=True, timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if result.returncode:
+            return None
+        if "Not connected" in result.stdout:
+            return False
+        if "Connected to " in result.stdout:
+            return True
+        return None
+
     def channel(self) -> int | None:
         """Read the associated AP frequency without scanning or bouncing Wi-Fi.
 

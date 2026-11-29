@@ -539,53 +539,65 @@ class Bridge:
                 pass
 
     async def _dock_recovery_tick(self):
-        """Recover a prolonged hardware outage independently of Wi-Fi retries.
+        """Recover a prolonged loss of physical Wi-Fi association.
 
         A live robot or channel inspection must never be interrupted.
-        The existing hardware outage clock also drives MRR's countdown.
+        MRR registration is independent of this timer.
         """
         if self.recovery_power is None:
             self.recovery_status = "not_configured"
             return
-        since = self._hardware_offline_since
-        if self.hardware_ready.is_set() or since is None:
+        # Only physical Wi-Fi loss authorizes dock recovery, never MRR loss
+        # or a failed PyCozmo handshake while the AP is associated.
+        def eligible():
+            return (not self.hardware_ready.is_set() and not self._reroll_active
+                    and not getattr(self.robot, "ready", False)
+                    and self.hardware_stage in ("connecting_wifi", "channel_waiting_for_wifi"))
+        if not eligible():
             self.recovery_status = "idle"
             self.recovery_outage = None
             self.recovery_next_at = 0.0
-            self.recovery_error = None
             return
-        if self.recovery_outage != since:
-            self.recovery_outage = since
-            self.recovery_next_at = since + 180
-            self.recovery_error = None
-        if (self._reroll_active or getattr(self.robot, "ready", False)
-                or self.hardware_stage in ("connecting_robot", "channel_inspecting_dock", "cleaning_up")):
-            self.recovery_status = "live_robot_session"
+        link = await asyncio.to_thread(self.wifi.link_state)
+        if not eligible():
             return
-        if time.monotonic() < self.recovery_next_at:
+        if link is not False:
+            self.recovery_status = "wifi_connected" if link else "wifi_status_unknown"
+            self.recovery_outage = None
+            self.recovery_next_at = 0.0
+            return
+        now = time.monotonic()
+        if self.recovery_outage is None:
+            self.recovery_outage = now
+            self.recovery_next_at = now + 180
+            self.recovery_error = None
+            LOG.info("Cozmo physical Wi-Fi link absent; dock recovery due in 180s")
+        since = self.recovery_outage
+        if now < self.recovery_next_at:
             self.recovery_status = "waiting"
             return
         if self.stop_event.is_set():
             return
-        # The hardware supervisor is still trying to establish a usable
-        # session. Do not gate recovery on NetworkManager scan results,
-        # which may be stale or fail during association.
         self.recovery_in_progress.set()
         self.recovery_status = "cycling_dock_power"
         self.recovery_attempts += 1
-        LOG.warning("Cozmo hardware unavailable for %.0fs; dock power recovery attempt %d",
+        LOG.warning("Cozmo physical Wi-Fi link absent for %.0fs; dock power recovery attempt %d",
                     time.monotonic() - since, self.recovery_attempts)
         def cycle():
+            if self.wifi.link_state() is not False:
+                return False
             if self.recovery_power.state() == "off":
                 self.recovery_power.set_power(True)
             else:
                 self.recovery_power.cycle()
+            return True
         task = asyncio.create_task(asyncio.to_thread(cycle))
         try:
-            await asyncio.shield(task)
+            performed = await asyncio.shield(task)
             self.recovery_error = None
-            self.recovery_status = "waiting_after_cycle"
-            LOG.info("Dock power restored; waiting for Cozmo")
+            self.recovery_status = "waiting_after_cycle" if performed else "wifi_connected"
+            if performed:
+                LOG.info("Dock power restored; waiting for Cozmo")
         except asyncio.CancelledError:
             await asyncio.gather(task, return_exceptions=True)
             raise
@@ -620,8 +632,8 @@ class Bridge:
             "enabled": self.dock_power is not None,
             "wifi_recovery_enabled": getattr(self, "recovery_power", None) is not None,
             "wifi_recovery_status": getattr(self, "recovery_status", "idle"),
-            "wifi_recovery_elapsed_seconds": (max(0, int(time.monotonic() - self._hardware_offline_since))
-                if getattr(self, "_hardware_offline_since", None) is not None else 0),
+            "wifi_recovery_elapsed_seconds": (max(0, int(time.monotonic() - self.recovery_outage))
+                if getattr(self, "recovery_outage", None) is not None else 0),
             "wifi_recovery_attempts": getattr(self, "recovery_attempts", 0),
             "wifi_recovery_retry_seconds": max(0, math.ceil(getattr(self, "recovery_next_at", 0) - time.monotonic())),
             "wifi_recovery_error": getattr(self, "recovery_error", None),
@@ -735,11 +747,17 @@ class Bridge:
                         return  # Keep this inspection socket for promotion.
 
                     if self.channel_actual is None:
-                        self._channel_stage("waiting_for_wifi")
+                        LOG.warning("Cannot determine Wi-Fi channel; retaining live Cozmo session")
+                        self.channel_status = "channel_unknown"
+                        verified = True
+                        return
                     elif not self._docked_for_reroll():
                         self._channel_stage("waiting_for_dock")
                     elif time.monotonic() < self.channel_next_attempt_at:
-                        self._channel_stage("retry_cooldown")
+                        LOG.warning("Channel differs during reroll cooldown; retaining live Cozmo session")
+                        self.channel_status = "retry_cooldown"
+                        verified = True
+                        return
                     else:
                         try:
                             if await asyncio.to_thread(self.dock_power.state) != "on":
@@ -759,6 +777,7 @@ class Bridge:
                             # The AP has been power-cycled; the previous
                             # channel is no longer a current measurement.
                             self.channel_actual = None
+                            self.channel_next_attempt_at = time.monotonic() + 180
                             self._channel_stage("waiting_for_wifi")
                             break  # Close inspection socket and wait for new AP.
                     await asyncio.sleep(1)
@@ -831,7 +850,9 @@ class Bridge:
                 if not await self._connect_checked_robot():
                     break
                 self.hardware_stage = "online"
-                self.channel_status = "matched" if self.dock_power else "disabled"
+                self.channel_status = ("disabled" if not self.dock_power else
+                    "matched" if self.channel_actual == self.cfg.channel_target else
+                    "channel_unknown" if self.channel_actual is None else "mismatch")
                 self.last_hardware_error = None
                 LOG.info("Cozmo hardware ready")
                 if diagnostics.active():
