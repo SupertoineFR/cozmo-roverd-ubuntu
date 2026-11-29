@@ -17,7 +17,7 @@ jobs:
       - name: Compile
         run: python -m compileall -q cozmo_roverd
       - name: Connection lifecycle regression tests
-        run: timeout 90s python -m pytest -v tests/test_wifi.py tests/test_channel_reroll.py
+        run: timeout 90s python -m pytest -v tests/test_wifi.py tests/test_channel_reroll.py tests/test_disconnection.py tests/test_protocol.py tests/test_setup.py
       - name: Unit tests
         if: always()
         run: timeout 180s python -m pytest -v --tb=short

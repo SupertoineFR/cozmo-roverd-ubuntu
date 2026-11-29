@@ -25,6 +25,12 @@ class FakeSocket:
 def disconnected_bridge():
     bridge = object.__new__(Bridge)
     bridge.hardware_ready = asyncio.Event()
+    bridge.dock_power = None
+    bridge.recovery_in_progress = asyncio.Event()
+    bridge.channel_actual = None
+    bridge.channel_status = "disabled"
+    bridge._hardware_offline_since = None
+    bridge.publisher = None
     bridge._reconnect_requested = threading.Event()
     bridge.stop_event = asyncio.Event()
     bridge.state_dirty = asyncio.Event()

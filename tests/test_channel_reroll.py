@@ -246,8 +246,10 @@ def test_preflight_frames_do_not_enter_rtsp():
         bridge.handle_frame("early-frame")
         assert frames == [] and analyzed == []
         bridge.hardware_ready.set()
-        bridge.handle_frame("live-frame")
-        assert frames == ["live-frame"] and analyzed == ["live-frame"]
+        from PIL import Image
+        frame = Image.new("RGB", (320, 240))
+        bridge.handle_frame(frame)
+        assert frames == [frame] and analyzed == [frame]
     asyncio.run(scenario())
 
 
