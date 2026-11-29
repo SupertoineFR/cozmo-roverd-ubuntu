@@ -16,5 +16,8 @@ jobs:
         run: bash scripts/install-patched-pycozmo.sh "$(command -v python)"
       - name: Compile
         run: python -m compileall -q cozmo_roverd
+      - name: Connection lifecycle regression tests
+        run: timeout 90s python -m pytest -v tests/test_wifi.py tests/test_channel_reroll.py
       - name: Unit tests
-        run: python -m pytest -q
+        if: always()
+        run: timeout 180s python -m pytest -v --tb=short

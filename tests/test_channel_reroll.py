@@ -398,3 +398,49 @@ def test_dock_recovery_never_cycles_live_or_unknown_link(monkeypatch):
         await bridge._dock_recovery_tick()
         assert power.actions == []
     asyncio.run(scenario())
+
+
+def test_recovery_and_channel_reroll_share_lifecycle(monkeypatch):
+    async def scenario():
+        bridge, power = bridge_case(config(), channels=(1, 6))
+        bridge.recovery_power = power
+        now = [100.0]
+        monkeypatch.setattr("cozmo_roverd.main.time.monotonic", lambda: now[0])
+        link = [False]
+        bridge.wifi.link_state = lambda: link[0]
+        bridge.hardware_stage = "connecting_wifi"
+        await bridge._dock_recovery_tick()
+        now[0] = 280
+        await bridge._dock_recovery_tick()
+        assert power.actions == ["state", "cycle"]
+        link[0] = True
+        await bridge._dock_recovery_tick()
+        assert bridge.recovery_next_at == 0
+        # At the wrong channel, recovery must not compete with the intentional
+        # shutdown and power cycle, even if Wi-Fi vanishes during that cycle.
+        original = bridge._restart_docked_for_channel
+        async def restart():
+            bridge._reroll_active = True
+            link[0] = False
+            now[0] = 700
+            await bridge._dock_recovery_tick()
+            assert power.actions == ["state", "cycle", "state"]
+            bridge._reroll_active = False
+            await original()
+            link[0] = True
+        bridge._restart_docked_for_channel = restart
+        async def no_wait(*args, **kwargs):
+            return None
+        monkeypatch.setattr("cozmo_roverd.main.asyncio.sleep", no_wait)
+        await bridge._prepare_channel()
+        assert bridge.channel_actual == 6
+        assert bridge.robot.actions == ["inspect", "shutdown", "close", "inspect"]
+        assert power.actions == ["state", "cycle", "state", "cycle", "wifi_wait"]
+        bridge.robot.promote_inspection()
+        bridge.hardware_ready.set()
+        bridge.mrr_connected = False
+        now[0] = 1100
+        await bridge._dock_recovery_tick()
+        assert power.actions.count("cycle") == 2
+        assert bridge._mrr_offline_remaining() is None
+    asyncio.run(scenario())

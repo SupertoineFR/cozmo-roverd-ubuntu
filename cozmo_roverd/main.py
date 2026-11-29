@@ -584,9 +584,10 @@ class Bridge:
         LOG.warning("Cozmo physical Wi-Fi link absent for %.0fs; dock power recovery attempt %d",
                     time.monotonic() - since, self.recovery_attempts)
         def cycle():
-            if self.wifi.link_state() is not False:
+            power_state = self.recovery_power.state()
+            if self.wifi.link_state() is not False or self.stop_event.is_set():
                 return False
-            if self.recovery_power.state() == "off":
+            if power_state == "off":
                 self.recovery_power.set_power(True)
             else:
                 self.recovery_power.cycle()

@@ -11,6 +11,7 @@ def config():
 
 def test_unplugged_adapter_is_retried_until_it_returns(monkeypatch):
     manager = wifi.Wifi(config())
+    monkeypatch.setattr(manager, "ensure_mtu", lambda: None)
     attempts = []
     delays = []
 
@@ -30,6 +31,7 @@ def test_unplugged_adapter_is_retried_until_it_returns(monkeypatch):
 
 def test_active_wifi_is_reused_without_forced_reassociation(monkeypatch):
     manager = wifi.Wifi(config())
+    monkeypatch.setattr(manager, "ensure_mtu", lambda: None)
     touched = []
     monkeypatch.setattr(manager, "active", lambda: True)
     monkeypatch.setattr(manager, "disconnect_other_cozmo_profiles",
@@ -42,6 +44,7 @@ def test_active_wifi_is_reused_without_forced_reassociation(monkeypatch):
 
 def test_activation_is_bounded_and_keeps_device_autoconnect_disabled(monkeypatch):
     manager = wifi.Wifi(config())
+    monkeypatch.setattr(manager, "ensure_mtu", lambda: None)
     commands = []
     monkeypatch.setattr(manager, "verify", lambda: None)
     monkeypatch.setattr(manager, "disconnect_other_cozmo_profiles", lambda: None)
