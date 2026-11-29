@@ -1056,13 +1056,13 @@ class Robot:
                 "mrr_tts_gain": self.mrr_tts_gain,
                 "mrr_horn_gain": self.mrr_horn_gain,
                 "mrr_forward_gain": self.mrr_forward_gain,
-                "last_synthesis": anim.last_synthesis if anim else None,
+                "tts_source": "server_rtsp",
                 "last_message": self.last_tts,
                 "last_error": self.last_tts_error,
                 "last_queued_frames": self.last_tts_frames,
                 "last_queued_at": self.last_tts_played_at,
                 "robot_reported_audio_frames": played,
-                "queued_frames_remaining": len(anim.audio) if anim else 0,
+                "queued_frames_remaining": len(anim.stream_audio) if anim else 0,
                 "speaker_disabled_after_transport_failure": self._tts_transport_faulted,
                 "hardware_speech_enabled": anim is not None,
             }
@@ -1121,29 +1121,7 @@ class Robot:
         anim = self._animation
         if anim:
             with anim.lock:
-                anim.generation += 1
-                anim.audio.clear()
-                anim.request = None
-
-    def speak(self, text, *, speed=1.0, engine="", voice="", pitch=0):
-        aliases = {"e":"espeak","f":"flite","gtts":"google","googletts":"google","chromegtts":"google"}
-        engine = str(engine or "espeak").strip().lower()
-        engine = aliases.get(engine,engine)
-        if engine not in ("espeak","flite","google"):
-            raise ValueError("Unsupported TTS engine: "+engine)
-        speed = float(speed or 1)
-        pitch = float(pitch or 0)
-        if not math.isfinite(speed) or not math.isfinite(pitch):
-            raise ValueError("Invalid TTS pitch or speed")
-        pitch = max(0,min(99,pitch)) if engine=="espeak" else max(.5,min(2,pitch or 1))
-        if not str(text).strip():
-            raise ValueError("TTS text required")
-        self.note_tts(text)
-        with self.lock:
-            if self._animation is None or not self.ready:
-                raise RuntimeError("Cozmo disconnected")
-            self.last_tts_error = None
-            self._animation.speak(self.last_tts,max(.5,min(2,speed)),engine,str(voice or ""),pitch)
+                anim.stream_audio.clear()
 
     def horn(self, action, waveform, freqs):
         with self.lock:
