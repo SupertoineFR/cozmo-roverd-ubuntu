@@ -134,7 +134,7 @@ def load(path: str) -> Config:
         raise ValueError("channel_reroll.enabled must be a boolean")
     if type(c.channel_target) is not int or c.channel_target not in (1, 6, 11):
         raise ValueError("channel_reroll.target_channel must be 1, 6 or 11")
-    if c.channel_reroll_enabled:
+    if c.channel_reroll_enabled or (c.home_assistant_url and c.home_assistant_token and c.home_assistant_switch):
         ha = urlsplit(c.home_assistant_url)
         if (ha.scheme not in ("http", "https") or not ha.hostname
                 or ha.username or ha.password or ha.query or ha.fragment

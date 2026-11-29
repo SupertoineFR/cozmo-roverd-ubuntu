@@ -380,6 +380,16 @@ function renderOverview(data, fresh) {
     if (reroll.retry_in_seconds > 0) description += " · retry in " + reroll.retry_in_seconds + " s";
     if (reroll.error) description += " · " + reroll.error;
   }
+  if (reroll.wifi_recovery_enabled === true) {
+    const recovery = reroll.wifi_recovery_status;
+    description += " · Dock recovery: " + formatStage(recovery);
+    if (reroll.wifi_recovery_retry_seconds > 0)
+      description += " (" + reroll.wifi_recovery_retry_seconds + " s until due)";
+    if (reroll.wifi_recovery_attempts) description += " · power attempts: " + reroll.wifi_recovery_attempts;
+    if (reroll.wifi_recovery_error) description += " · " + reroll.wifi_recovery_error;
+  } else if (reroll.wifi_recovery_enabled === false) {
+    description += " · Dock recovery not configured (save HA URL, token and switch)";
+  }
   setText("channel-live", description);
   $("channel-live").className = "notice" +
     (reroll.status === "error" || reroll.status === "home_assistant_unavailable" ? " error" :

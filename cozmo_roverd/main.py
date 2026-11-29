@@ -53,13 +53,19 @@ class Bridge:
         self.last_state_sent = 0.0
         self.loop = asyncio.get_running_loop()
         self.wifi = Wifi(config)
-        self.dock_power = (DockPower(config.home_assistant_url,
-                                     config.home_assistant_token,
-                                     config.home_assistant_switch)
-                           if config.channel_reroll_enabled else None)
+        self.recovery_power = (DockPower(config.home_assistant_url,
+                                         config.home_assistant_token,
+                                         config.home_assistant_switch)
+                               if config.home_assistant_url and config.home_assistant_token
+                               and config.home_assistant_switch else None)
+        self.dock_power = self.recovery_power if config.channel_reroll_enabled else None
         self.wifi.should_stop = self.stop_event.is_set
-        if self.dock_power is not None:
-            self.wifi.on_missing_ap = self._recover_missing_wifi
+        self.recovery_status = "idle" if self.recovery_power else "not_configured"
+        self.recovery_error = None
+        self.recovery_attempts = 0
+        self.recovery_next_at = 0.0
+        self.recovery_outage = None
+        self.recovery_in_progress = asyncio.Event()
         self.channel_actual = None
         self.channel_status = "disabled" if self.dock_power is None else "waiting_for_wifi"
         self.channel_attempts = 0
@@ -532,20 +538,75 @@ class Bridge:
             except asyncio.TimeoutError:
                 pass
 
-    def _recover_missing_wifi(self):
-        # Called only by the Wi-Fi wait worker, not concurrently with the
-        # channel-reroll inspection or normal hardware operation.
-        if self.stop_event.is_set() or self._reroll_active:
+    async def _dock_recovery_tick(self):
+        """Recover a prolonged hardware outage independently of Wi-Fi retries.
+
+        A live robot or channel inspection must never be interrupted.
+        The existing hardware outage clock also drives MRR's countdown.
+        """
+        if self.recovery_power is None:
+            self.recovery_status = "not_configured"
             return
-        LOG.warning("Cozmo Wi-Fi unavailable for three minutes; recovering dock power")
-        try:
-            if self.dock_power.state() == "off":
-                self.dock_power.set_power(True)
+        since = self._hardware_offline_since
+        if self.hardware_ready.is_set() or since is None:
+            self.recovery_status = "idle"
+            self.recovery_outage = None
+            self.recovery_next_at = 0.0
+            self.recovery_error = None
+            return
+        if self.recovery_outage != since:
+            self.recovery_outage = since
+            self.recovery_next_at = since + 180
+            self.recovery_error = None
+        if (self._reroll_active or getattr(self.robot, "ready", False)
+                or self.hardware_stage in ("connecting_robot", "channel_inspecting_dock", "cleaning_up")):
+            self.recovery_status = "live_robot_session"
+            return
+        if time.monotonic() < self.recovery_next_at:
+            self.recovery_status = "waiting"
+            return
+        if self.stop_event.is_set():
+            return
+        # The hardware supervisor is still trying to establish a usable
+        # session. Do not gate recovery on NetworkManager scan results,
+        # which may be stale or fail during association.
+        self.recovery_in_progress.set()
+        self.recovery_status = "cycling_dock_power"
+        self.recovery_attempts += 1
+        LOG.warning("Cozmo hardware unavailable for %.0fs; dock power recovery attempt %d",
+                    time.monotonic() - since, self.recovery_attempts)
+        def cycle():
+            if self.recovery_power.state() == "off":
+                self.recovery_power.set_power(True)
             else:
-                self.dock_power.cycle()
-            LOG.info("Dock power restored; waiting for Cozmo AP")
-        except Exception:
-            LOG.exception("Dock power recovery failed; will retry after another absence interval")
+                self.recovery_power.cycle()
+        task = asyncio.create_task(asyncio.to_thread(cycle))
+        try:
+            await asyncio.shield(task)
+            self.recovery_error = None
+            self.recovery_status = "waiting_after_cycle"
+            LOG.info("Dock power restored; waiting for Cozmo")
+        except asyncio.CancelledError:
+            await asyncio.gather(task, return_exceptions=True)
+            raise
+        except Exception as exc:
+            self.recovery_error = str(exc)[:180]
+            self.recovery_status = "error"
+            LOG.exception("Dock power recovery failed")
+        finally:
+            self.recovery_next_at = time.monotonic() + 180
+            self.recovery_in_progress.clear()
+
+    async def _dock_recovery(self):
+        LOG.info("Dock outage recovery %s (180 seconds)",
+                 "enabled" if self.recovery_power else "not configured")
+        while not self.stop_event.is_set():
+            await self._dock_recovery_tick()
+            await asyncio.sleep(1)
+
+    async def _wait_for_dock_recovery(self):
+        while self.recovery_in_progress.is_set():
+            await asyncio.sleep(.2)
 
     def _camera_link_active(self, now):
         """A recent live PyCozmo frame is positive evidence of an active link."""
@@ -557,9 +618,13 @@ class Bridge:
     def channel_state(self):
         return {
             "enabled": self.dock_power is not None,
-            "wifi_recovery_status": getattr(self.wifi, "missing_ap_status", "idle"),
-            "wifi_recovery_elapsed_seconds": (max(0, int(time.monotonic() - self.wifi._missing_since))
-                if getattr(self.wifi, "_missing_since", None) is not None else 0),
+            "wifi_recovery_enabled": getattr(self, "recovery_power", None) is not None,
+            "wifi_recovery_status": getattr(self, "recovery_status", "idle"),
+            "wifi_recovery_elapsed_seconds": (max(0, int(time.monotonic() - self._hardware_offline_since))
+                if getattr(self, "_hardware_offline_since", None) is not None else 0),
+            "wifi_recovery_attempts": getattr(self, "recovery_attempts", 0),
+            "wifi_recovery_retry_seconds": max(0, math.ceil(getattr(self, "recovery_next_at", 0) - time.monotonic())),
+            "wifi_recovery_error": getattr(self, "recovery_error", None),
             "target": self.cfg.channel_target if self.dock_power else None,
             "actual": self.channel_actual,
             "status": self.channel_status,
@@ -712,6 +777,7 @@ class Bridge:
                 return
             # Wi-Fi association must complete again before any new inspection.
             await asyncio.to_thread(self.wifi.wait)
+            await self._wait_for_dock_recovery()
         raise asyncio.CancelledError()
 
     async def _connect_checked_robot(self):
@@ -761,6 +827,7 @@ class Bridge:
                 if diagnostics.active():
                     diagnostics.active().event("hardware_stage", stage=self.hardware_stage)
                 await asyncio.to_thread(self.wifi.wait)
+                await self._wait_for_dock_recovery()
                 if not await self._connect_checked_robot():
                     break
                 self.hardware_stage = "online"
@@ -789,7 +856,7 @@ class Bridge:
                         break
                     now = time.monotonic()
                     if now - last_wifi_check >= 2.0:
-                        if self.wifi.active():
+                        if await asyncio.to_thread(self.wifi.active):
                             wifi_misses = 0
                         else:
                             wifi_misses += 1
@@ -933,7 +1000,8 @@ class Bridge:
         if self.publisher: self.publisher.start()
         tasks = [asyncio.create_task(self._hardware()), asyncio.create_task(self._mrr()),
                  asyncio.create_task(self._telemetry_file()),
-                 asyncio.create_task(self._preview_worker())]
+                 asyncio.create_task(self._preview_worker()),
+                 asyncio.create_task(self._dock_recovery())]
         if self.config_path:
             tasks.append(asyncio.create_task(self._video_config_worker()))
         # Maintain independent cadences rather than one serial 50ms loop.
