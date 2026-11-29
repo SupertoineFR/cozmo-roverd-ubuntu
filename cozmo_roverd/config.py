@@ -2,9 +2,24 @@
 from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 import re
 import tomllib
+
+ROVER_WS_PORT = 65037
+
+def normalize_server_url(value: str) -> str:
+    """MRR's direct rover endpoint, independent of its old web UI port."""
+    parsed = urlsplit(value.strip())
+    _ = parsed.port  # Reject malformed port values.
+    if (parsed.scheme not in ("ws", "wss") or not parsed.hostname
+            or parsed.path.rstrip("/") != "/rover"
+            or parsed.username or parsed.password or parsed.query or parsed.fragment):
+        raise ValueError("MRR URL must be ws(s)://host:65037/rover without credentials")
+    host = parsed.hostname
+    if ":" in host:
+        host = f"[{host}]"
+    return urlunsplit((parsed.scheme, f"{host}:{ROVER_WS_PORT}", "/rover", "", ""))
 
 CAMERA_DEFAULTS = {"camera_color": True, "camera_resolution": "QVGA"}
 CAMERA_RESOLUTIONS = ("QQVGA", "QVGA", "CVGA", "VGA")
@@ -75,7 +90,7 @@ def load(path: str) -> Config:
     reroll = data.get("channel_reroll", {})
     audio = data.get("audio", {})
     c = Config(
-        name=str(rover["name"]), server_url=str(rover["server_url"]),
+        name=str(rover["name"]), server_url=normalize_server_url(str(rover["server_url"])),
         interface=str(wifi["interface"]), ssid=str(wifi.get("ssid", "")),
         password=str(wifi.get("password", "")),
         description=str(rover.get("description", "Anki Cozmo")),

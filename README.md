@@ -34,6 +34,8 @@ The setup UI validates data, keeps existing passwords when appropriate, writes `
 
 To upgrade an existing installation, `git pull` then rerun `sudo bash install-fedora.sh`. Existing configuration is preserved. A git pull and service restart alone do not update the installed Python package. You do **not** have to manually edit the TOML. The web UI uses the same configuration file as the daemon.
 
+MRR rover control uses the dedicated WebSocket endpoint `ws://SERVER:65037/rover`. Existing saved URLs are normalized to port 65037 on load and in the setup console; saving settings persists the normalized URL. RTSP stays on port 8554. Keep the rover port restricted to the trusted rover network.
+
 The setup page listens on `0.0.0.0:8765` and does not change MRR itself. **There is no authentication or encryption**: anyone who can reach this port can change robot networking and restart the service. Keep port 8765 on a trusted LAN and do not forward it onto the internet.
 
 ## Optional Home Assistant dock-only Wi-Fi channel reroll

@@ -23,7 +23,7 @@ from importlib.resources import files
 from threading import Lock
 from urllib.parse import urlsplit
 
-from .config import load, rtsp_target, VIDEO_DEFAULTS, video_options, CAMERA_DEFAULTS, camera_options
+from .config import load, rtsp_target, normalize_server_url, VIDEO_DEFAULTS, video_options, CAMERA_DEFAULTS, camera_options
 from .preview import request_preview
 from .home_assistant import DockPower, DockPowerError
 
@@ -165,6 +165,13 @@ def read_config(path: str) -> dict:
         return {}
 
 
+def displayed_server_url(value):
+    try:
+        return normalize_server_url(value)
+    except (ValueError, TypeError, AttributeError):
+        return value
+
+
 def public_config(path: str) -> dict:
     d = read_config(path)
     rover, wifi, media = d.get("rover", {}), d.get("wifi", {}), d.get("media", {})
@@ -175,7 +182,7 @@ def public_config(path: str) -> dict:
         "description": rover.get("description", "Cozmo"),
         "color": rover.get("color", "#3ba8ff"),
         "private": rover.get("private", False),
-        "server_url": rover.get("server_url", ""),
+        "server_url": displayed_server_url(rover.get("server_url", "")),
         "interface": wifi.get("interface", ""),
         "ssid": wifi.get("ssid", ""),
         "has_password": bool(wifi.get("password")),
@@ -234,16 +241,7 @@ def validate_payload(payload: dict, current: dict) -> dict:
         password = oldwifi.get("password", "")
     if not isinstance(password, str) or len(password) < 8 or len(password) > 63:
         raise ValueError("Enter the Cozmo Wi-Fi password (8–63 characters)")
-    url = str(payload.get("server_url", "")).strip()
-    parsed = urlsplit(url)
-    try:
-        _port = parsed.port
-    except ValueError as exc:
-        raise ValueError("Invalid MRR server port") from exc
-    if parsed.scheme not in ("ws", "wss") or not parsed.hostname or parsed.path.rstrip("/") != "/rover":
-        raise ValueError("MRR URL must end in /rover and begin with ws:// or wss://")
-    if parsed.username or parsed.password or parsed.query or parsed.fragment:
-        raise ValueError("Do not include credentials, query strings or fragments in MRR URL")
+    url = normalize_server_url(str(payload.get("server_url", "")))
     private = payload.get("private", False)
     if type(private) is not bool:
         raise ValueError("Private rover option must be on or off")
@@ -368,11 +366,9 @@ def service_status() -> dict:
 
 
 def server_probe(url: str) -> dict:
-    p = urlsplit(url)
     try:
-        port = p.port or (443 if p.scheme == "wss" else 80)
-        if p.scheme not in ("ws", "wss") or not p.hostname or p.path.rstrip("/") != "/rover":
-            raise ValueError("Enter an MRR WebSocket URL ending with /rover")
+        p = urlsplit(normalize_server_url(url))
+        port = p.port
         with socket.create_connection((p.hostname, port), timeout=3):
             return {"reachable": True, "message": "Server port is reachable (rover protocol not yet tested)"}
     except (OSError, ValueError) as exc:
