@@ -747,17 +747,11 @@ class Bridge:
                         return  # Keep this inspection socket for promotion.
 
                     if self.channel_actual is None:
-                        LOG.warning("Cannot determine Wi-Fi channel; retaining live Cozmo session")
-                        self.channel_status = "channel_unknown"
-                        verified = True
-                        return
+                        self._channel_stage("waiting_for_wifi")
                     elif not self._docked_for_reroll():
                         self._channel_stage("waiting_for_dock")
                     elif time.monotonic() < self.channel_next_attempt_at:
-                        LOG.warning("Channel differs during reroll cooldown; retaining live Cozmo session")
-                        self.channel_status = "retry_cooldown"
-                        verified = True
-                        return
+                        self._channel_stage("retry_cooldown")
                     else:
                         try:
                             if await asyncio.to_thread(self.dock_power.state) != "on":
@@ -777,7 +771,6 @@ class Bridge:
                             # The AP has been power-cycled; the previous
                             # channel is no longer a current measurement.
                             self.channel_actual = None
-                            self.channel_next_attempt_at = time.monotonic() + 180
                             self._channel_stage("waiting_for_wifi")
                             break  # Close inspection socket and wait for new AP.
                     await asyncio.sleep(1)
@@ -850,9 +843,7 @@ class Bridge:
                 if not await self._connect_checked_robot():
                     break
                 self.hardware_stage = "online"
-                self.channel_status = ("disabled" if not self.dock_power else
-                    "matched" if self.channel_actual == self.cfg.channel_target else
-                    "channel_unknown" if self.channel_actual is None else "mismatch")
+                self.channel_status = "matched" if self.dock_power else "disabled"
                 self.last_hardware_error = None
                 LOG.info("Cozmo hardware ready")
                 if diagnostics.active():
