@@ -66,6 +66,7 @@ def test_missing_ap_cycles_only_after_three_minutes(monkeypatch):
     manager.on_missing_ap = lambda: cycles.append(now[0])
     monkeypatch.setattr(manager, "active", lambda: False)
     monkeypatch.setattr(manager, "ap_visible", lambda: False)
+    monkeypatch.setattr(manager, "verify", lambda: None)
     monkeypatch.setattr(wifi.time, "monotonic", lambda: now[0])
     for moment in (0, 60, 179, 180, 181, 359, 360):
         now[0] = moment
@@ -73,14 +74,30 @@ def test_missing_ap_cycles_only_after_three_minutes(monkeypatch):
     assert cycles == [180, 360]
 
 
-def test_visible_or_unknown_ap_resets_absence_timer(monkeypatch):
+def test_visible_ap_resets_timer_but_scan_errors_do_not(monkeypatch):
     manager = wifi.Wifi(config())
     cycles = []
-    manager.on_missing_ap = lambda: cycles.append(1)
+    now = [0]
+    manager.on_missing_ap = lambda: cycles.append(now[0])
     monkeypatch.setattr(manager, "active", lambda: False)
+    monkeypatch.setattr(manager, "verify", lambda: None)
+    monkeypatch.setattr(wifi.time, "monotonic", lambda: now[0])
     for moment, visible in ((0, False), (179, True), (180, False),
-                            (359, None), (360, False), (539, False)):
+                            (359, None), (360, None), (539, False)):
+        now[0] = moment
         monkeypatch.setattr(manager, "ap_visible", lambda: visible)
-        monkeypatch.setattr(wifi.time, "monotonic", lambda: moment)
         manager.check_missing_ap()
-    assert not cycles
+    assert cycles == [360]
+
+
+def test_missing_adapter_defers_dock_cycle(monkeypatch):
+    manager = wifi.Wifi(config())
+    manager.on_missing_ap = lambda: (_ for _ in ()).throw(AssertionError("unexpected cycle"))
+    monkeypatch.setattr(manager, "active", lambda: False)
+    monkeypatch.setattr(manager, "ap_visible", lambda: None)
+    def missing():
+        raise RuntimeError("adapter missing")
+    monkeypatch.setattr(manager, "verify", missing)
+    monkeypatch.setattr(wifi.time, "monotonic", lambda: 180)
+    manager._missing_since = 0
+    manager.check_missing_ap()

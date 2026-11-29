@@ -24,6 +24,7 @@ class Wifi:
         self.on_missing_ap = None
         self.should_stop = lambda: False
         self._missing_since = None
+        self.missing_ap_status = "idle"
 
     def verify(self):
         kind = nm("-g", "GENERAL.TYPE", "device", "show", self.cfg.interface)
@@ -115,26 +116,44 @@ class Wifi:
                        "list", "ifname", self.cfg.interface, "--rescan", "yes",
                        timeout=25)
             return self.cfg.ssid in ssids.splitlines()
-        except Exception:
+        except Exception as exc:
+            LOG.warning("Cozmo AP scan unavailable: %s", exc)
             return None
 
     def check_missing_ap(self):
         if self.on_missing_ap is None or self.should_stop():
             return
-        visible = self.ap_visible()
         now = time.monotonic()
-        if visible is not False:
-            # A failed scan or visible AP is not evidence of absence.
+        if self.active():
             self._missing_since = None
+            self.missing_ap_status = "associated"
             return
         if self._missing_since is None:
             self._missing_since = now
-        elif now - self._missing_since >= 180:
-            # At most one attempt per three minutes of confirmed absence,
-            # including when Home Assistant is unreachable.
-            self._missing_since = now
-            if not self.should_stop() and not self.active():
+        visible = self.ap_visible()
+        now = time.monotonic()
+        if visible is True:
+            self._missing_since = None
+            self.missing_ap_status = "visible"
+            return
+        # A scan error is not proof of presence. Keep elapsed time across
+        # transient NetworkManager failures, but verify the adapter before
+        # using dock power as a recovery mechanism.
+        self.missing_ap_status = "absent" if visible is False else "scan_unavailable"
+        elapsed = now - self._missing_since
+        LOG.info("Cozmo Wi-Fi recovery: %s, %.0fs / 180s", self.missing_ap_status, elapsed)
+        if elapsed >= 180 and not self.should_stop() and not self.active():
+            try:
+                self.verify()
+            except Exception as exc:
+                LOG.warning("Dock recovery deferred: adapter verification failed: %s", exc)
+                return
+            self.missing_ap_status = "cycling_dock_power"
+            try:
                 self.on_missing_ap()
+            finally:
+                self._missing_since = time.monotonic()
+                self.missing_ap_status = "waiting_after_cycle"
 
     def wait(self):
         """Re-use an existing Cozmo association; don't bounce a working link.
@@ -145,15 +164,19 @@ class Wifi:
         """
         while not self.should_stop():
             try:
+                if self.on_missing_ap is not None and self._missing_since is None:
+                    self._missing_since = time.monotonic()
                 if self.active():
                     self.disconnect_other_cozmo_profiles()
                     self.ensure_mtu()
                     self._missing_since = None
+                    self.missing_ap_status = "associated"
                     LOG.info("Reusing active Cozmo Wi-Fi association on %s", self.cfg.interface)
                     return
                 self.connect()
                 self.ensure_mtu()
                 self._missing_since = None
+                self.missing_ap_status = "associated"
                 return
             except Exception as exc:
                 LOG.warning("Cozmo Wi-Fi unavailable: %s; retry in 3 seconds", exc)

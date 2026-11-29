@@ -537,7 +537,7 @@ class Bridge:
         # channel-reroll inspection or normal hardware operation.
         if self.stop_event.is_set() or self._reroll_active:
             return
-        LOG.warning("Cozmo AP missing for three minutes; recovering dock power")
+        LOG.warning("Cozmo Wi-Fi unavailable for three minutes; recovering dock power")
         try:
             if self.dock_power.state() == "off":
                 self.dock_power.set_power(True)
@@ -557,6 +557,9 @@ class Bridge:
     def channel_state(self):
         return {
             "enabled": self.dock_power is not None,
+            "wifi_recovery_status": getattr(self.wifi, "missing_ap_status", "idle"),
+            "wifi_recovery_elapsed_seconds": (max(0, int(time.monotonic() - self.wifi._missing_since))
+                if getattr(self.wifi, "_missing_since", None) is not None else 0),
             "target": self.cfg.channel_target if self.dock_power else None,
             "actual": self.channel_actual,
             "status": self.channel_status,
