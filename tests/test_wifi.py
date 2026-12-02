@@ -61,3 +61,23 @@ def test_activation_is_bounded_and_keeps_device_autoconnect_disabled(monkeypatch
              manager.profile, "ifname", "wlan2"), {"timeout": 25}) in commands
     assert (("device", "set", "wlan2", "autoconnect", "no"), {}) in commands
 
+
+
+def test_stale_nm_profile_does_not_mask_lost_physical_link(monkeypatch):
+    manager = wifi.Wifi(config())
+    monkeypatch.setattr(wifi, "nm", lambda *args: manager.profile)
+    monkeypatch.setattr(manager, "link_state", lambda: False)
+    assert not manager.active()
+    monkeypatch.setattr(manager, "link_state", lambda: True)
+    assert manager.active()
+
+
+def test_physical_link_checks_the_configured_ssid(monkeypatch):
+    manager = wifi.Wifi(config())
+    result = SimpleNamespace(returncode=0, stdout="Connected to aa:bb:cc:dd:ee:ff\n\tSSID: OtherNetwork\n")
+    monkeypatch.setattr(wifi.subprocess, "run", lambda *a, **kw: result)
+    assert manager.link_state() is False
+    result.stdout = "Connected to aa:bb:cc:dd:ee:ff\n\tSSID: Cozmo_TEST\n"
+    assert manager.link_state() is True
+    result.stdout = "Not connected.\n"
+    assert manager.link_state() is False
