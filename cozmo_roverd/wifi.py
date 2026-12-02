@@ -105,7 +105,15 @@ class Wifi:
         if int(mtu_path.read_text()) != COZMO_MTU:
             raise RuntimeError("Could not apply Cozmo MTU 1500")
 
-    def wait(self):
+    def release_for_reroll(self):
+        """Drop only our old association before intentionally rebooting Cozmo."""
+        self.verify()
+        current = nm("-g", "GENERAL.CONNECTION", "device", "show", self.cfg.interface)
+        if current == self.profile:
+            LOG.info("Releasing old Cozmo Wi-Fi association before dock power cycle")
+            nm("--wait", "10", "connection", "down", self.profile, timeout=15)
+
+    def wait(self, *, fresh=False):
         """Re-use an existing Cozmo association; don't bounce a working link.
 
         NetworkManager 'connection up' causes a new association even when
@@ -114,13 +122,23 @@ class Wifi:
         """
         while not self.should_stop():
             try:
-                if self.active():
+                if not fresh and self.active():
                     self.disconnect_other_cozmo_profiles()
                     self.ensure_mtu()
                     LOG.info("Reusing active Cozmo Wi-Fi association on %s", self.cfg.interface)
                     return
+                if fresh:
+                    # A reboot can change the channel while retaining the SSID/BSSID.
+                    # Request a targeted scan; NM may already have a scan in progress.
+                    try:
+                        nm("device", "wifi", "rescan", "ifname", self.cfg.interface,
+                           "ssid", self.cfg.ssid, timeout=10)
+                    except Exception as exc:
+                        LOG.debug("Cozmo rescan unavailable: %s", exc)
                 self.connect()
                 self.ensure_mtu()
+                if fresh and self.link_state() is not True:
+                    raise RuntimeError("Fresh Cozmo Wi-Fi association not confirmed")
                 return
             except Exception as exc:
                 LOG.warning("Cozmo Wi-Fi unavailable: %s; retry in 3 seconds", exc)

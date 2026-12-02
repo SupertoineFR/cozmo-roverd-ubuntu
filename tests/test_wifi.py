@@ -81,3 +81,45 @@ def test_physical_link_checks_the_configured_ssid(monkeypatch):
     assert manager.link_state() is True
     result.stdout = "Not connected.\n"
     assert manager.link_state() is False
+
+
+def test_reroll_releases_only_owned_profile(monkeypatch):
+    manager = wifi.Wifi(config())
+    monkeypatch.setattr(manager, "verify", lambda: None)
+    commands = []
+    current = [manager.profile]
+    def fake_nm(*args, **kwargs):
+        commands.append(args)
+        return current[0] if args[0] == "-g" else ""
+    monkeypatch.setattr(wifi, "nm", fake_nm)
+    manager.release_for_reroll()
+    assert ("--wait", "10", "connection", "down", manager.profile) in commands
+    commands.clear()
+    current[0] = "unrelated-profile"
+    manager.release_for_reroll()
+    assert len(commands) == 1
+
+
+def test_fresh_reroll_does_not_reuse_old_association(monkeypatch):
+    manager = wifi.Wifi(config())
+    calls = []
+    monkeypatch.setattr(manager, "active", lambda: True)
+    monkeypatch.setattr(manager, "connect", lambda: calls.append("activate"))
+    monkeypatch.setattr(manager, "ensure_mtu", lambda: None)
+    monkeypatch.setattr(manager, "link_state", lambda: True)
+    monkeypatch.setattr(wifi, "nm", lambda *args, **kwargs: calls.append(args))
+    manager.wait(fresh=True)
+    assert calls == [("device", "wifi", "rescan", "ifname", "wlan2", "ssid", "Cozmo_TEST"), "activate"]
+
+
+def test_fresh_reroll_retries_until_physical_association_confirmed(monkeypatch):
+    manager = wifi.Wifi(config())
+    links = iter([False, True])
+    attempts = []
+    monkeypatch.setattr(manager, "connect", lambda: attempts.append(1))
+    monkeypatch.setattr(manager, "ensure_mtu", lambda: None)
+    monkeypatch.setattr(manager, "link_state", lambda: next(links))
+    monkeypatch.setattr(wifi, "nm", lambda *args, **kwargs: "")
+    monkeypatch.setattr(wifi.time, "sleep", lambda _: None)
+    manager.wait(fresh=True)
+    assert attempts == [1, 1]

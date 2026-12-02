@@ -84,7 +84,8 @@ def bridge_case(c, *, docked=True, channels=(1,)):
     it = iter(channels)
     bridge.wifi.channel = lambda: next(it)
     bridge.wifi.active = lambda: True
-    bridge.wifi.wait = lambda: power.actions.append("wifi_wait")
+    bridge.wifi.release_for_reroll = lambda: power.actions.append("wifi_release")
+    bridge.wifi.wait = lambda *, fresh=False: power.actions.append("wifi_wait_fresh" if fresh else "wifi_wait")
     return bridge, power
 
 
@@ -121,7 +122,7 @@ def test_wrong_channel_still_uses_dock_only_inspection(monkeypatch):
         assert bridge.robot.actions == [
             "inspect", "shutdown", "close", "inspect", "promote"
         ]
-        assert power.actions == ["state", "cycle", "wifi_wait"]
+        assert power.actions == ["state", "wifi_release", "cycle", "wifi_wait_fresh"]
         assert bridge.channel_status == "matched"
     asyncio.run(scenario())
 
@@ -212,7 +213,7 @@ def test_successful_reroll_requires_second_inspection_before_promotion(monkeypat
         assert bridge.channel_attempts == 1
         assert not bridge.hardware_ready.is_set()
         assert bridge.robot.actions == ["inspect", "shutdown", "close", "inspect"]
-        assert power.actions == ["state", "cycle", "wifi_wait"]
+        assert power.actions == ["state", "wifi_release", "cycle", "wifi_wait_fresh"]
         bridge.robot.promote_inspection()
         assert bridge.robot.actions[-1] == "promote"
     asyncio.run(scenario())
@@ -437,7 +438,7 @@ def test_recovery_and_channel_reroll_share_lifecycle(monkeypatch):
         await bridge._prepare_channel()
         assert bridge.channel_actual == 6
         assert bridge.robot.actions == ["inspect", "shutdown", "close", "inspect"]
-        assert power.actions == ["state", "cycle", "state", "cycle", "wifi_wait"]
+        assert power.actions == ["state", "cycle", "state", "wifi_release", "cycle", "wifi_wait_fresh"]
         bridge.robot.promote_inspection()
         bridge.hardware_ready.set()
         bridge.mrr_connected = False
@@ -468,4 +469,21 @@ def test_dock_recovery_timer_survives_disconnected_supervisor_stage_changes(monk
         now[0] = 460
         await bridge._dock_recovery_tick()
         assert power.actions == ["state", "cycle", "state", "cycle"]
+    asyncio.run(scenario())
+
+
+def test_multiple_rerolls_release_and_reassociate_before_each_inspection(monkeypatch):
+    async def no_wait(*args, **kwargs):
+        return None
+    monkeypatch.setattr("cozmo_roverd.main.asyncio.sleep", no_wait)
+    async def scenario():
+        bridge, power = bridge_case(config(), channels=(1, 11, 6))
+        await bridge._prepare_channel()
+        assert bridge.robot.actions == ["inspect", "shutdown", "close",
+                                        "inspect", "shutdown", "close", "inspect"]
+        assert power.actions == ["state", "wifi_release", "cycle", "wifi_wait_fresh",
+                                 "state", "wifi_release", "cycle", "wifi_wait_fresh"]
+        assert bridge.channel_actual == 6
+        assert bridge.channel_attempts == 2
+        assert not bridge.hardware_ready.is_set()
     asyncio.run(scenario())
