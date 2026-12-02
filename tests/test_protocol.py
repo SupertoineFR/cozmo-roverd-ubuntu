@@ -51,8 +51,16 @@ def test_docked_state_never_declares_movement_locked():
     assert s["dockingStatus"]["movementLocked"] is False
 
 
-def test_server_tts_media_advertisement():
-    h = hello("cozmo", "Cozmo", "#ffffff", 100, tts_url="rtsp://mrr:8554/cozmo-tts")
-    assert h["media"]["tts"]["enabled"] is True
-    assert h["media"]["tts"]["streamUrl"] == "rtsp://mrr:8554/cozmo-tts"
+def test_server_speaker_media_advertisement():
+    h = hello("cozmo", "Cozmo", "#ffffff", 100, speaker_url="rtsp://mrr:8554/cozmo-speaker")
+    assert h["media"]["audioPlayback"]["enabled"] is True
+    assert h["media"]["audioPlayback"]["streamUrl"] == "rtsp://mrr:8554/cozmo-speaker"
     assert "defaultEngine" not in h["audio"]
+
+
+def test_speaker_state_and_hello_agree():
+    settings = {"volume": 42, "sync1": True, "sync2": False}
+    h = hello("cozmo", "Cozmo", "#ffffff", 100, speaker=settings)
+    assert h["speaker"] == state(speaker=settings)["state"]["speaker"]
+    assert "horn" not in h and "tts" not in h["media"]
+    assert not h["media"]["audioCapture"]["enabled"]
