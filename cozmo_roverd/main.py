@@ -576,8 +576,7 @@ class Bridge:
         # or a failed PyCozmo handshake while the AP is associated.
         def eligible():
             return (not self.hardware_ready.is_set() and not self._reroll_active
-                    and not getattr(self.robot, "ready", False)
-                    and self.hardware_stage in ("connecting_wifi", "channel_waiting_for_wifi"))
+                    and not getattr(self.robot, "ready", False))
         if not eligible():
             self.recovery_status = "idle"
             self.recovery_outage = None
@@ -610,7 +609,7 @@ class Bridge:
                     time.monotonic() - since, self.recovery_attempts)
         def cycle():
             power_state = self.recovery_power.state()
-            if self.wifi.link_state() is not False or self.stop_event.is_set():
+            if self.wifi.link_state() is not False or self.stop_event.is_set() or not eligible():
                 return False
             if power_state == "off":
                 self.recovery_power.set_power(True)
