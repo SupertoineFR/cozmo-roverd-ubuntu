@@ -99,6 +99,7 @@ def test_bridge_state_sender_resends_snapshot_and_never_needs_sensor_queue():
             self.messages.append(json.loads(value))
     async def exercise():
         bridge = object.__new__(Bridge)
+        bridge.speaker = {"volume": 100, "sync1": False, "sync2": False}
         bridge.hardware_ready = asyncio.Event()
         bridge.hardware_ready.set()
         bridge.stop_event = asyncio.Event()
@@ -149,6 +150,7 @@ def test_docked_state_survives_paused_robotstate_packets():
     robot = NS(ready=True, headlight=False, battery=tracker,
                dock_assist=False, docking_phase=None)
     bridge = object.__new__(Bridge)
+    bridge.speaker = {"volume": 100, "sync1": False, "sync2": False}
     bridge.robot = robot
     output = bridge.current_state()["state"]
     assert output["docked"] is True
@@ -237,6 +239,7 @@ def test_hud_uses_corrected_lift_reading_from_live_robot_packet():
     from cozmo_roverd.media import Publisher
     from PIL import Image
     bridge = object.__new__(Bridge)
+    bridge.speaker = {"volume": 100, "sync1": False, "sync2": False}
     robot = Robot(max_speed=100, on_state=lambda: None,
                   on_sensor=lambda: None, on_frame=lambda image: None)
     bridge.robot = robot
@@ -371,6 +374,7 @@ def test_mrr_sensor_keeps_last_measured_voltage_while_docked_and_silent():
     tracker = BatteryTracker()
     tracker.observe(3.92, 0x3000)
     bridge = object.__new__(Bridge)
+    bridge.speaker = {"volume": 100, "sync1": False, "sync2": False}
     bridge.robot = NS(battery=tracker, latest={})
     reading = bridge.current_sensor()["sensors"]
     assert reading["voltageMv"] == 3920
@@ -433,6 +437,7 @@ def test_camera_analysis_does_not_delay_video_callback_and_is_sampled():
         release.wait(2)
     robot.observe_camera_brightness = slow_analysis
     bridge = object.__new__(Bridge)
+    bridge.speaker = {"volume": 100, "sync1": False, "sync2": False}
     bridge.robot = robot
     bridge.publisher = NS(submit=lambda image: submitted.append(image))
     robot._start_packet_workers()
