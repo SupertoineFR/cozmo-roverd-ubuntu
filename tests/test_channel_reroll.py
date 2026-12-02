@@ -446,3 +446,26 @@ def test_recovery_and_channel_reroll_share_lifecycle(monkeypatch):
         assert power.actions.count("cycle") == 2
         assert bridge._mrr_offline_remaining() is None
     asyncio.run(scenario())
+
+
+def test_dock_recovery_timer_survives_disconnected_supervisor_stage_changes(monkeypatch):
+    async def scenario():
+        bridge = Bridge(config(channel_reroll_enabled=False))
+        power = FakePower()
+        bridge.recovery_power = power
+        bridge.wifi.link_state = lambda: False
+        now = [100.0]
+        monkeypatch.setattr("cozmo_roverd.main.time.monotonic", lambda: now[0])
+        for stage, elapsed in (("connecting_wifi", 0), ("retrying", 60),
+                               ("cleaning_up", 120), ("connecting_wifi", 179),
+                               ("retrying", 180)):
+            bridge.hardware_stage = stage
+            now[0] = 100 + elapsed
+            await bridge._dock_recovery_tick()
+            if elapsed < 180:
+                assert power.actions == []
+        assert power.actions == ["state", "cycle"]
+        now[0] = 460
+        await bridge._dock_recovery_tick()
+        assert power.actions == ["state", "cycle", "state", "cycle"]
+    asyncio.run(scenario())
