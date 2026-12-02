@@ -24,6 +24,7 @@ class FakeSocket:
 
 def disconnected_bridge():
     bridge = object.__new__(Bridge)
+    bridge.speaker = {"volume": 100, "sync1": False, "sync2": False}
     bridge.hardware_ready = asyncio.Event()
     bridge.dock_power = None
     bridge.recovery_in_progress = asyncio.Event()
