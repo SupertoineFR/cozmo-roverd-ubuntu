@@ -3,7 +3,7 @@ from __future__ import annotations
 import math
 import time
 
-def hello(name: str, description: str, color: str, max_speed: int, video: bool = True, private: bool = False, tts_url: str = "", video_url: str = "") -> dict:
+def hello(name: str, description: str, color: str, max_speed: int, video: bool = True, private: bool = False, speaker_url: str = "", video_url: str = "", speaker=None) -> dict:
     return {
         "type": "hello", "name": name, "description": description,
         "color": color, "maxWheelSpeed": max_speed,
@@ -21,11 +21,9 @@ def hello(name: str, description: str, color: str, max_speed: int, video: bool =
         "headlight": {"enabled": True, "initialOn": False},
         "laser": {"enabled": False},
         "audio": {"outputSampleRate": 22320, "outputChannels": 1},
-        "horn": {"enabled": True, "volume": 0.25, "sineGain": 1.0, "sawGain": 1.0,
-                 "sampleRate": 22320, "channels": 1, "maxDuration": "2s"},
+        "speaker": speaker if speaker is not None else {"volume": 100, "sync1": False, "sync2": False},
         "media": {"rtspPort": 8554, "video": {"enabled": video, "profile": "custom", "publishUrl": video_url},
-                  "tts": {"enabled": bool(tts_url), "profile": "custom", "streamUrl": tts_url},
-                  "audioCapture": {"enabled": False}, "audioPlayback": {"enabled": False}},
+                  "audioCapture": {"enabled": False}, "audioPlayback": {"enabled": bool(speaker_url), "profile": "custom", "streamUrl": speaker_url}},
         "peripherals": [{"id": "cozmo", "name": "Cozmo", "controls": [
             {"id": "lift", "name": "Lift height (%)", "type": "slider", "min": 0, "max": 100},
             {"id": "camera_mode", "name": "Camera mode (Color / Grayscale)", "type": "button", "mode": "momentary"},
@@ -47,7 +45,7 @@ def battery_percent(voltage):
     return 100
 
 
-def state(*, charging=None, docked=None, voltage=None, headlight=False, driving=True, battery=None, dock_assist=False, docking_phase=None) -> dict:
+def state(*, charging=None, docked=None, voltage=None, headlight=False, driving=True, battery=None, dock_assist=False, docking_phase=None, speaker=None) -> dict:
     percent = battery_percent(voltage)
     if battery is None:
         battery = {"percent": percent, "charging": charging, "low": percent <= 15 if percent is not None else None, "critical": percent <= 5 if percent is not None else None, "needsCharge": percent <= 15 if percent is not None else None}
@@ -59,7 +57,8 @@ def state(*, charging=None, docked=None, voltage=None, headlight=False, driving=
             "dockingStatus": {"phase": phase, "movementLocked": False,
                               "cameraLocked": bool(dock_assist), "error": None},
             "battery": battery,
-            "headlightOn": headlight, "laserOn": None
+            "headlightOn": headlight, "laserOn": None,
+            "speaker": speaker if speaker is not None else {"volume": 100, "sync1": False, "sync2": False}
         }
     }
 
