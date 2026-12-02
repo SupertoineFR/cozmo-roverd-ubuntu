@@ -155,9 +155,7 @@ function configFromUI() {
     ssid: field("ssid").trim(),
     password: field("password"),
     max_speed: Number(field("speed")),
-    speaker_volume: field("speaker-volume").trim() === "" ? null : Number(field("speaker-volume")),
-    tts_gain: field("tts-gain").trim() === "" ? null : Number(field("tts-gain")),
-    horn_gain: field("horn-gain").trim() === "" ? null : Number(field("horn-gain")),
+    playback_gain: field("playback-gain").trim() === "" ? null : Number(field("playback-gain")),
     camera_mode: "auto",
     hud: $("hud").checked,
     fps: Number(field("fps")),
@@ -194,9 +192,7 @@ function applyConfig(config, options) {
   $("ha-token-hint").textContent = config.home_assistant_has_token
     ? "Token saved. Leave blank to keep it when URL and switch remain unchanged."
     : "Enter a long-lived Home Assistant access token.";
-  $("speaker-volume").value = config.speaker_volume ?? 65535;
-  $("tts-gain").value = config.tts_gain ?? 9000;
-  $("horn-gain").value = config.horn_gain ?? 9000;
+  $("playback-gain").value = config.playback_gain ?? 9000;
   $("video").checked = config.video !== false;
   $("camera-enabled").checked = config.camera_enabled !== false;
   $("hud").checked = config.hud !== false;
@@ -493,7 +489,7 @@ function renderDiagnostics(data, fresh) {
     diagCard("Face & speech", [
       ["Last TTS", displayMetric(data.last_tts)],
       ["Speech status", displayMetric(data.last_tts_error)],
-      ["Hardware speaker", displayMetric(speaker.enabled)],
+      ["Hardware speaker", displayMetric(speaker.speaker_volume)],
       ["Face frames", displayMetric(data.face_frames_sent)],
       ["Last face error", displayMetric(data.face_last_error)]
     ])
