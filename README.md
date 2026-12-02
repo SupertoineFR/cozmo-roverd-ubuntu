@@ -191,11 +191,21 @@ These are genuine physical commands, and **they may hang the robot's firmware**.
 
 In addition to the existing command and playback counters, the isolated test records **actual socket-level UDP frame headers** (transmit/receive direction, timestamps, sequence first/last, ACK number, packet types/lengths, and repeated sequence ranges), checks declared sequence spans against the number of reliable packets in each frame, and observes exceptions otherwise swallowed by PyCozmo's `SendThread.run`. Its observer forwards original socket bytes unchanged; it does not change `_send_packets`, ACK handling, retransmissions, or production transport. The terminal output prints the first malformed frames, send-thread exceptions, final outbound/inbound UDP frame headers and the ACK/queue timeline. Only metadata is retained, not image or audio payloads. Detailed results remain in `/var/log/cozmo-roverd/hardware-tests/<timestamp>-diagnostics/` including `wire-frames.jsonl`. The runner does not require opening or transferring these files to see the evidence.
 
-## Server-generated TTS
+## Unified MRR speaker playback
 
-MRR owns speech synthesis and voice selection. Cozmo-roverd reads the dedicated RTSP Opus stream at `rtsp://SERVER:8554/ROVER-tts` and converts it to Cozmo's native mono audio frames. The WebSocket TTS message only updates the face text. Local speaker calibration and horn generation remain on the bridge. FFmpeg is required for stream decoding; no eSpeak, Flite, or Google Chrome TTS assets are installed by the normal installer.
+MRR mixes TTS, horns, browser microphone audio, files and cues into one
+mono Opus stream at `rtsp://SERVER:8554/ROVER-speaker`. Cozmo-roverd keeps
+the receiver connected and converts to Cozmo's 22,320 Hz native audio frames.
+TTS commands update the face text only. No local speech or horn generator
+is used.
 
-Standalone experimental audio diagnostics may still use eSpeak as an explicitly installed test dependency; they do not run in the bridge service. Existing system packages or downloaded assets are not automatically deleted during upgrades.
+MRR speaker volume maps directly from 0–100 to the native 0–65535 hardware
+volume. Volume and sync1/sync2 are saved atomically beside the configuration
+as `/etc/cozmo-roverd.toml.speaker.json` (back up this file along with TOML).
+The previous hardware volume seeds the initial percentage; the old TTS gain
+seeds the unified playback gain. The setup UI controls only the latter.
+Cozmo has no microphone capture. Audio receiver errors retry independently
+of robot Wi-Fi recovery.
 
 
 ## Cozmo low-battery charging recovery
