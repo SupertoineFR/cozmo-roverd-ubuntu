@@ -8,6 +8,7 @@ import math
 import os
 import signal
 import threading
+import tempfile
 import time
 from pathlib import Path
 from urllib.parse import urlsplit, quote
@@ -78,8 +79,7 @@ class Bridge:
         self.robot = Robot(max_speed=config.max_speed, on_state=self.publish_state,
                            on_sensor=self.publish_sensor, on_frame=self.handle_frame,
                            camera_mode=config.camera_mode, camera_enabled=config.camera_enabled,
-                           speaker_volume=config.speaker_volume, tts_gain=config.tts_gain,
-                           horn_gain=config.horn_gain,
+                           speaker_volume=config.speaker_volume, playback_gain=config.playback_gain,
                            **{key: getattr(config, key, default) for key, default in CAMERA_DEFAULTS.items()})
         # Reuse recent SOC/sag learning across service restarts. Do not write
         # persistent files from the PyCozmo receive callback.
@@ -97,12 +97,48 @@ class Bridge:
         host = urlsplit(config.server_url).hostname
         if ":" in host:
             host = f"[{host}]"
-        self.tts_url = f"rtsp://{host}:8554/{quote(config.name, safe='')}-tts"
-        self.robot.tts_stream_url = self.tts_url
+        self.speaker_url = f"rtsp://{host}:8554/{quote(config.name, safe='')}-speaker"
+        self.robot.speaker_stream_url = self.speaker_url
+        self.speaker_path = Path(str(config_path) + ".speaker.json") if config_path else None
+        self.speaker = {"volume": round(config.speaker_volume * 100 / 65535), "sync1": False, "sync2": False}
+        if self.speaker_path and self.speaker_path.exists():
+            try:
+                self.speaker = self.validated_speaker(json.loads(self.speaker_path.read_text()))
+            except (OSError, ValueError, TypeError):
+                LOG.warning("Invalid saved speaker settings", exc_info=True)
+        self.robot.speaker_volume = round(self.speaker["volume"] * 65535 / 100)
         self.head_degrees = 10.0
         self._diag_last_sample = 0.0
         if self.publisher:
             self.publisher.state_provider = self.hud_state
+
+    def validated_speaker(self, payload):
+        if not isinstance(payload, dict) or not payload or set(payload) - {"volume", "sync1", "sync2"}:
+            raise ValueError("Invalid speaker settings")
+        result = {**self.speaker, **payload}
+        if type(result["volume"]) is not int or not 0 <= result["volume"] <= 100:
+            raise ValueError("Speaker volume must be an integer 0–100")
+        if any(type(result[key]) is not bool for key in ("sync1", "sync2")):
+            raise ValueError("Speaker sync flags must be booleans")
+        return result
+
+    def set_speaker(self, payload):
+        settings = self.validated_speaker(payload)
+        if self.speaker_path:
+            fd, tmp = tempfile.mkstemp(dir=self.speaker_path.parent, prefix=".speaker-")
+            try:
+                with os.fdopen(fd, "w") as stream:
+                    json.dump(settings, stream)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(tmp, self.speaker_path)
+            finally:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
+        with self.robot.lock:
+            self.robot.speaker_volume = round(settings["volume"] * 65535 / 100)
+            self.speaker = settings
+        self.publish_state()
 
     def publish_state(self):
         # Status callbacks originate in PyCozmo's receive thread. Coalesce
@@ -121,7 +157,7 @@ class Bridge:
                          headlight=self.robot.headlight, voltage=None,
                          driving=self.hardware_ready.is_set(),
                          dock_assist=self.robot.dock_assist,
-                         docking_phase=self.robot.docking_phase)
+                         docking_phase=self.robot.docking_phase, speaker=dict(self.speaker))
         return state(charging=battery.charging,
                      docked=battery.docked,
                      headlight=self.robot.headlight,
@@ -129,7 +165,7 @@ class Bridge:
                      battery=battery.battery_state(),
                      driving=self.hardware_ready.is_set(),
                      dock_assist=self.robot.dock_assist,
-                     docking_phase=self.robot.docking_phase)
+                     docking_phase=self.robot.docking_phase, speaker=dict(self.speaker))
 
     def current_sensor(self):
         latest = self.robot.latest
@@ -220,19 +256,8 @@ class Bridge:
                 raise ValueError("TTS text must be a string")
             # Audio is independently delivered by the server over RTSP.
             self.robot.note_tts(text)
-        elif cmd == "horn":
-            payload = msg.get("horn")
-            if not isinstance(payload, dict):
-                raise ValueError("horn payload required")
-            self.robot.horn(str(payload.get("action","")).lower(),
-                            str(payload.get("waveform","")).lower(),payload.get("freqs",[]))
-        elif cmd == "audioLevels":
-            payload = msg.get("audioLevels")
-            if not isinstance(payload, dict):
-                raise ValueError("audioLevels payload missing")
-            levels = {key: max(0.0, min(4.0, finite(payload[key])))
-                      for key in ("hornGain", "ttsGain", "forwardGain") if key in payload}
-            self.robot.set_audio_levels(levels)
+        elif cmd == "speaker":
+            self.set_speaker(msg.get("speaker"))
         elif cmd == "headlight":
             payload = msg.get("headlight")
             action = payload.get("action") if isinstance(payload, dict) else None
@@ -465,7 +490,7 @@ class Bridge:
                 # Prevent duplicate, unsolicited commands from changing hardware state.
                 error = None
                 try:
-                    if not self.hardware_ready.is_set() and msg.get("type") not in ("tts", "audioLevels"):
+                    if not self.hardware_ready.is_set() and msg.get("type") not in ("tts", "speaker"):
                         raise RuntimeError("Cozmo temporarily disconnected; reconnecting")
                     await asyncio.to_thread(self.execute, msg)
                 except Exception as exc:
@@ -499,7 +524,7 @@ class Bridge:
                     await ws.send(json.dumps(hello(
                         self.cfg.name, self.cfg.description, self.cfg.color,
                         self.cfg.max_speed, self.cfg.video, self.cfg.private,
-                        tts_url=self.tts_url, video_url=rtsp_target(self.cfg))))
+                        speaker_url=self.speaker_url, video_url=rtsp_target(self.cfg), speaker=dict(self.speaker))))
                     initial_state = self.current_state()
                     await ws.send(json.dumps(initial_state))
                     self.mrr_connected = True
@@ -1000,6 +1025,8 @@ class Bridge:
                     config = await asyncio.to_thread(load, self.config_path)
                     if self.publisher:
                         self.publisher.configure(**{key: getattr(config, key) for key in VIDEO_DEFAULTS})
+                    with self.robot.lock:
+                        self.robot.playback_gain = config.playback_gain
                     camera = {key: getattr(config, key) for key in CAMERA_DEFAULTS}
                     if camera != saved_camera:
                         await asyncio.to_thread(self.robot.set_camera_input, **camera)
