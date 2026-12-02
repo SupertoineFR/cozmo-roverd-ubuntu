@@ -713,12 +713,6 @@ class Bridge:
                 # the local socket cannot be cleaned up normally.
                 cleanup_error = exc
                 LOG.error("Cozmo cleanup failed after shutdown; restoring dock power")
-            # Do not reuse an association belonging to the pre-shutdown AP.
-            # Even if release fails, restore dock power before propagating the error.
-            try:
-                await asyncio.to_thread(self.wifi.release_for_reroll)
-            except Exception as exc:
-                LOG.warning("Could not release old Cozmo Wi-Fi profile: %s", exc)
             self._channel_stage("cycling_dock_power")
             cycle_started = True
             # DockPower.cycle restores ON in its own finally, including
@@ -818,9 +812,8 @@ class Bridge:
                         os._exit(1)
             if self.stop_event.is_set():
                 return
-            # Intentional robot reboot requires a fresh association, not
-            # the ordinary PyCozmo reconnect path that reuses a working link.
-            await asyncio.to_thread(self.wifi.wait, fresh=True)
+            # Wi-Fi association must complete again before any new inspection.
+            await asyncio.to_thread(self.wifi.wait)
             await self._wait_for_dock_recovery()
         raise asyncio.CancelledError()
 

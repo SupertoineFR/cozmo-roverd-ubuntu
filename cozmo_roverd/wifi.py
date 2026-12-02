@@ -62,40 +62,8 @@ class Wifi:
             LOG.info("Disconnecting obsolete Cozmo profile %s on %s", name, device)
             nm("connection", "down", name)
 
-    def activation_state(self):
-        """Return NM device state and selected profile, including in-flight activations."""
-        raw = nm("-g", "GENERAL.STATE,GENERAL.CONNECTION", "device", "show",
-                 self.cfg.interface, timeout=10).splitlines()
-        if len(raw) != 2:
-            raise RuntimeError("NetworkManager device state unavailable")
-        return int(raw[0].split()[0]), raw[1]
-
-    def wait_activation(self):
-        """Observe an existing activation until NM completes or fails it.
-
-        A client-side nmcli timeout does not cancel NetworkManager activation.
-        Do not modify the profile or issue another up while it is in progress.
-        """
-        while not self.should_stop():
-            state, profile = self.activation_state()
-            if profile != self.profile:
-                return False
-            if state == 100:
-                return self.link_state() is True
-            if not 40 <= state <= 90:
-                return False
-            time.sleep(1)
-        raise RuntimeError("Cozmo Wi-Fi wait stopped")
-
     def connect(self):
         self.verify()
-        # Adopt an activation left running by a previous nmcli invocation
-        # or service restart, rather than interrupting its scan/auth/DHCP.
-        state, profile = self.activation_state()
-        if profile == self.profile and 40 <= state <= 90:
-            LOG.info("Waiting for existing Cozmo Wi-Fi activation (NM state %s)", state)
-            if self.wait_activation():
-                return
         self.disconnect_other_cozmo_profiles()
         # Existing non-Cozmo profiles are left untouched. This explicitly activates
         # only our interface-bound profile and prevents DHCP from replacing the uplink.
@@ -117,21 +85,10 @@ class Wifi:
         nm("device", "set", self.cfg.interface, "managed", "yes")
         # Disable device autoconnect: do not fall back to personal/home Wi-Fi profiles.
         nm("device", "set", self.cfg.interface, "autoconnect", "no")
-        # Submit once; let NetworkManager own its scan/auth/DHCP timeouts.
-        nm("--wait", "0", "connection", "up", self.profile,
-           "ifname", self.cfg.interface, timeout=10)
-        # The asynchronous request may not yet be reflected in device state.
-        # Wait briefly for it to become visible without submitting again.
-        for _ in range(10):
-            if self.should_stop():
-                raise RuntimeError("Cozmo Wi-Fi wait stopped")
-            state, profile = self.activation_state()
-            if profile == self.profile and 40 <= state <= 100:
-                if self.wait_activation():
-                    return
-                break
-            time.sleep(1)
-        raise RuntimeError(f"NetworkManager activation ended without association (state {state})")
+        # Bound each activation attempt so a replugged USB adapter gets
+        # another chance promptly instead of spending 55s in one stale attempt.
+        nm("--wait", "20", "connection", "up", self.profile,
+           "ifname", self.cfg.interface, timeout=25)
 
     def ensure_mtu(self):
         """Override Cozmo DHCP option 26 (576), which breaks large UDP commands."""
@@ -148,15 +105,7 @@ class Wifi:
         if int(mtu_path.read_text()) != COZMO_MTU:
             raise RuntimeError("Could not apply Cozmo MTU 1500")
 
-    def release_for_reroll(self):
-        """Drop only our old association before intentionally rebooting Cozmo."""
-        self.verify()
-        current = nm("-g", "GENERAL.CONNECTION", "device", "show", self.cfg.interface)
-        if current == self.profile:
-            LOG.info("Releasing old Cozmo Wi-Fi association before dock power cycle")
-            nm("--wait", "10", "connection", "down", self.profile, timeout=15)
-
-    def wait(self, *, fresh=False):
+    def wait(self):
         """Re-use an existing Cozmo association; don't bounce a working link.
 
         NetworkManager 'connection up' causes a new association even when
@@ -165,33 +114,23 @@ class Wifi:
         """
         while not self.should_stop():
             try:
-                if not fresh and self.active():
+                if self.active():
                     self.disconnect_other_cozmo_profiles()
                     self.ensure_mtu()
                     LOG.info("Reusing active Cozmo Wi-Fi association on %s", self.cfg.interface)
                     return
-                if fresh:
-                    # A reboot can change the channel while retaining the SSID/BSSID.
-                    # Request a targeted scan; NM may already have a scan in progress.
-                    try:
-                        nm("device", "wifi", "rescan", "ifname", self.cfg.interface,
-                           "ssid", self.cfg.ssid, timeout=10)
-                    except Exception as exc:
-                        LOG.debug("Cozmo rescan unavailable: %s", exc)
                 self.connect()
                 self.ensure_mtu()
-                if fresh and self.link_state() is not True:
-                    raise RuntimeError("Fresh Cozmo Wi-Fi association not confirmed")
                 return
             except Exception as exc:
                 LOG.warning("Cozmo Wi-Fi unavailable: %s; retry in 3 seconds", exc)
                 time.sleep(3)
+
         raise RuntimeError("Cozmo Wi-Fi wait stopped")
 
     def active(self) -> bool:
         try:
-            state, profile = self.activation_state()
-            return state == 100 and profile == self.profile and self.link_state() is True
+            return nm("-g", "GENERAL.CONNECTION", "device", "show", self.cfg.interface) == self.profile
         except Exception:
             return False
 
