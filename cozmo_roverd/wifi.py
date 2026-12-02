@@ -129,7 +129,8 @@ class Wifi:
 
     def active(self) -> bool:
         try:
-            return nm("-g", "GENERAL.CONNECTION", "device", "show", self.cfg.interface) == self.profile
+            return (nm("-g", "GENERAL.CONNECTION", "device", "show", self.cfg.interface) == self.profile
+                    and self.link_state() is not False)
         except Exception:
             return False
 
@@ -145,7 +146,11 @@ class Wifi:
         if "Not connected" in result.stdout:
             return False
         if "Connected to " in result.stdout:
-            return True
+            for line in result.stdout.splitlines():
+                field = line.strip()
+                if field.startswith("SSID:"):
+                    return field.partition(":")[2].strip() == self.cfg.ssid
+            return None
         return None
 
     def channel(self) -> int | None:
