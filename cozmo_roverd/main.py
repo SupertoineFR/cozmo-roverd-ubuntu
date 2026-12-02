@@ -32,6 +32,15 @@ def _env_enabled(name, default=False):
     return value.strip().lower() in ("1", "true", "yes", "on")
 
 
+def speaker_state_path(config_path):
+    # systemd supplies this directory and keeps it writable under ProtectSystem.
+    state_dir = os.environ.get("STATE_DIRECTORY")
+    if state_dir:
+        return Path(state_dir) / "speaker.json"
+    # Standalone invocations retain per-config state, outside the service sandbox.
+    return Path(str(config_path) + ".speaker.json") if config_path else None
+
+
 class Bridge:
     def __init__(self, config, config_path=None):
         self.cfg = config
@@ -99,11 +108,15 @@ class Bridge:
             host = f"[{host}]"
         self.speaker_url = f"rtsp://{host}:8554/{quote(config.name, safe='')}-speaker"
         self.robot.speaker_stream_url = self.speaker_url
-        self.speaker_path = Path(str(config_path) + ".speaker.json") if config_path else None
+        self.speaker_path = speaker_state_path(config_path)
         self.speaker = {"volume": round(config.speaker_volume * 100 / 65535), "sync1": False, "sync2": False}
-        if self.speaker_path and self.speaker_path.exists():
+        legacy_path = Path(str(config_path) + ".speaker.json") if config_path else None
+        saved_path = self.speaker_path
+        if saved_path and not saved_path.exists() and legacy_path and legacy_path.exists():
+            saved_path = legacy_path
+        if saved_path and saved_path.exists():
             try:
-                self.speaker = self.validated_speaker(json.loads(self.speaker_path.read_text()))
+                self.speaker = self.validated_speaker(json.loads(saved_path.read_text()))
             except (OSError, ValueError, TypeError):
                 LOG.warning("Invalid saved speaker settings", exc_info=True)
         self.robot.speaker_volume = round(self.speaker["volume"] * 65535 / 100)
