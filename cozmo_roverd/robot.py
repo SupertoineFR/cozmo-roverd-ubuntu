@@ -16,6 +16,7 @@ from .telemetry import snapshot
 from .config import camera_options
 from collections import deque
 from .robot_packet import BatteryTracker, snapshot_packet
+from .help_monitor import HelpMonitor
 LOG = logging.getLogger(__name__)
 
 class Robot:
@@ -65,6 +66,7 @@ class Robot:
         self.commanded_wheels = (0, 0)
         self.ready = False
         self.battery = BatteryTracker()
+        self.help_monitor = HelpMonitor()
         self.packets_received = 0
         self._state_queue = queue.Queue(maxsize=1)
         self._state_worker = None
@@ -433,8 +435,12 @@ class Robot:
                 self.last_packet_error = str(exc)[:160]
             data["battery_tracking"] = battery.diagnostic()
             data["packet_count"] = self.packets_received
+            previous_help = self.help_monitor.state
+            if not self._inspection_mode:
+                self.help_monitor.observe(data, self.commanded_wheels, now, docked=bool(contact))
+            data["help"] = self.help_monitor.state
             self.latest = data
-            changed = old != (self.on_charger, self.charging, self.cliff,
+            changed = previous_help != self.help_monitor.state or old != (self.on_charger, self.charging, self.cliff,
                              self.picked_up, self.dock_assist)
             if changed:
                 self.on_state()
@@ -1154,6 +1160,7 @@ class Robot:
             anim.close()
         if cli is None:
             self._stop_packet_workers()
+            self.help_monitor.pause()
             return
         LOG.info("Closing local PyCozmo client for reconnection")
         try:
@@ -1162,3 +1169,4 @@ class Robot:
             LOG.exception("Could not close PyCozmo client")
         finally:
             self._stop_packet_workers()
+            self.help_monitor.pause()

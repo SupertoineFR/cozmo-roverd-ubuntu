@@ -45,13 +45,14 @@ def battery_percent(voltage):
     return 100
 
 
-def state(*, charging=None, docked=None, voltage=None, headlight=False, driving=True, battery=None, dock_assist=False, docking_phase=None, speaker=None) -> dict:
+def state(*, charging=None, docked=None, voltage=None, headlight=False, driving=True, battery=None, dock_assist=False, docking_phase=None, speaker=None, help_state=None) -> dict:
     percent = battery_percent(voltage)
     if battery is None:
         battery = {"percent": percent, "charging": charging, "low": percent <= 15 if percent is not None else None, "critical": percent <= 5 if percent is not None else None, "needsCharge": percent <= 15 if percent is not None else None}
     phase = docking_phase or ("charging" if charging else "docked" if docked else "idle" if docked is False else "unknown")
     return {
         "type": "roverState", "state": {
+            "help": dict(help_state) if help_state is not None else {"needed": False, "reason": ""},
             "drivingMode": driving, "dockAssist": dock_assist, "docking": False,
             "docked": docked,
             "dockingStatus": {"phase": phase, "movementLocked": False,

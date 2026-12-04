@@ -170,7 +170,8 @@ class Bridge:
                          headlight=self.robot.headlight, voltage=None,
                          driving=self.hardware_ready.is_set(),
                          dock_assist=self.robot.dock_assist,
-                         docking_phase=self.robot.docking_phase, speaker=dict(self.speaker))
+                         docking_phase=self.robot.docking_phase, speaker=dict(self.speaker),
+                         help_state=self.robot.help_monitor.state)
         return state(charging=battery.charging,
                      docked=battery.docked,
                      headlight=self.robot.headlight,
@@ -178,7 +179,8 @@ class Bridge:
                      battery=battery.battery_state(),
                      driving=self.hardware_ready.is_set(),
                      dock_assist=self.robot.dock_assist,
-                     docking_phase=self.robot.docking_phase, speaker=dict(self.speaker))
+                     docking_phase=self.robot.docking_phase, speaker=dict(self.speaker),
+                         help_state=self.robot.help_monitor.state)
 
     def current_sensor(self):
         latest = self.robot.latest
@@ -359,6 +361,7 @@ class Bridge:
             "voltage": battery.voltage,
             "docked": battery.docked,
             "charging": battery.charging,
+            "help": self.robot.help_monitor.state,
             "cliff": latest.get("cliff_detected"),
             "picked_up": latest.get("picked_up"),
             "head": latest.get("head_angle_deg"),
