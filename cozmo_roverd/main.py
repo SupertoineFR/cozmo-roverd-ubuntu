@@ -8,6 +8,7 @@ import math
 import os
 import signal
 import threading
+import tempfile
 import time
 from pathlib import Path
 from urllib.parse import urlsplit, quote
@@ -29,6 +30,15 @@ def _env_enabled(name, default=False):
     if value is None:
         return default
     return value.strip().lower() in ("1", "true", "yes", "on")
+
+
+def speaker_state_path(config_path):
+    # systemd supplies this directory and keeps it writable under ProtectSystem.
+    state_dir = os.environ.get("STATE_DIRECTORY")
+    if state_dir:
+        return Path(state_dir) / "speaker.json"
+    # Standalone invocations retain per-config state, outside the service sandbox.
+    return Path(str(config_path) + ".speaker.json") if config_path else None
 
 
 class Bridge:
@@ -78,8 +88,7 @@ class Bridge:
         self.robot = Robot(max_speed=config.max_speed, on_state=self.publish_state,
                            on_sensor=self.publish_sensor, on_frame=self.handle_frame,
                            camera_mode=config.camera_mode, camera_enabled=config.camera_enabled,
-                           speaker_volume=config.speaker_volume, tts_gain=config.tts_gain,
-                           horn_gain=config.horn_gain,
+                           speaker_volume=config.speaker_volume, playback_gain=config.playback_gain,
                            **{key: getattr(config, key, default) for key, default in CAMERA_DEFAULTS.items()})
         # Reuse recent SOC/sag learning across service restarts. Do not write
         # persistent files from the PyCozmo receive callback.
@@ -97,12 +106,52 @@ class Bridge:
         host = urlsplit(config.server_url).hostname
         if ":" in host:
             host = f"[{host}]"
-        self.tts_url = f"rtsp://{host}:8554/{quote(config.name, safe='')}-tts"
-        self.robot.tts_stream_url = self.tts_url
+        self.speaker_url = f"rtsp://{host}:8554/{quote(config.name, safe='')}-speaker"
+        self.robot.speaker_stream_url = self.speaker_url
+        self.speaker_path = speaker_state_path(config_path)
+        self.speaker = {"volume": round(config.speaker_volume * 100 / 65535), "sync1": False, "sync2": False}
+        legacy_path = Path(str(config_path) + ".speaker.json") if config_path else None
+        saved_path = self.speaker_path
+        if saved_path and not saved_path.exists() and legacy_path and legacy_path.exists():
+            saved_path = legacy_path
+        if saved_path and saved_path.exists():
+            try:
+                self.speaker = self.validated_speaker(json.loads(saved_path.read_text()))
+            except (OSError, ValueError, TypeError):
+                LOG.warning("Invalid saved speaker settings", exc_info=True)
+        self.robot.speaker_volume = round(self.speaker["volume"] * 65535 / 100)
         self.head_degrees = 10.0
         self._diag_last_sample = 0.0
         if self.publisher:
             self.publisher.state_provider = self.hud_state
+
+    def validated_speaker(self, payload):
+        if not isinstance(payload, dict) or not payload or set(payload) - {"volume", "sync1", "sync2"}:
+            raise ValueError("Invalid speaker settings")
+        result = {**self.speaker, **payload}
+        if type(result["volume"]) is not int or not 0 <= result["volume"] <= 100:
+            raise ValueError("Speaker volume must be an integer 0–100")
+        if any(type(result[key]) is not bool for key in ("sync1", "sync2")):
+            raise ValueError("Speaker sync flags must be booleans")
+        return result
+
+    def set_speaker(self, payload):
+        settings = self.validated_speaker(payload)
+        if self.speaker_path:
+            fd, tmp = tempfile.mkstemp(dir=self.speaker_path.parent, prefix=".speaker-")
+            try:
+                with os.fdopen(fd, "w") as stream:
+                    json.dump(settings, stream)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(tmp, self.speaker_path)
+            finally:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
+        with self.robot.lock:
+            self.robot.speaker_volume = round(settings["volume"] * 65535 / 100)
+            self.speaker = settings
+        self.publish_state()
 
     def publish_state(self):
         # Status callbacks originate in PyCozmo's receive thread. Coalesce
@@ -121,7 +170,8 @@ class Bridge:
                          headlight=self.robot.headlight, voltage=None,
                          driving=self.hardware_ready.is_set(),
                          dock_assist=self.robot.dock_assist,
-                         docking_phase=self.robot.docking_phase)
+                         docking_phase=self.robot.docking_phase, speaker=dict(self.speaker),
+                         help_state=self.robot.help_monitor.state)
         return state(charging=battery.charging,
                      docked=battery.docked,
                      headlight=self.robot.headlight,
@@ -129,7 +179,8 @@ class Bridge:
                      battery=battery.battery_state(),
                      driving=self.hardware_ready.is_set(),
                      dock_assist=self.robot.dock_assist,
-                     docking_phase=self.robot.docking_phase)
+                     docking_phase=self.robot.docking_phase, speaker=dict(self.speaker),
+                         help_state=self.robot.help_monitor.state)
 
     def current_sensor(self):
         latest = self.robot.latest
@@ -220,19 +271,8 @@ class Bridge:
                 raise ValueError("TTS text must be a string")
             # Audio is independently delivered by the server over RTSP.
             self.robot.note_tts(text)
-        elif cmd == "horn":
-            payload = msg.get("horn")
-            if not isinstance(payload, dict):
-                raise ValueError("horn payload required")
-            self.robot.horn(str(payload.get("action","")).lower(),
-                            str(payload.get("waveform","")).lower(),payload.get("freqs",[]))
-        elif cmd == "audioLevels":
-            payload = msg.get("audioLevels")
-            if not isinstance(payload, dict):
-                raise ValueError("audioLevels payload missing")
-            levels = {key: max(0.0, min(4.0, finite(payload[key])))
-                      for key in ("hornGain", "ttsGain", "forwardGain") if key in payload}
-            self.robot.set_audio_levels(levels)
+        elif cmd == "speaker":
+            self.set_speaker(msg.get("speaker"))
         elif cmd == "headlight":
             payload = msg.get("headlight")
             action = payload.get("action") if isinstance(payload, dict) else None
@@ -321,6 +361,7 @@ class Bridge:
             "voltage": battery.voltage,
             "docked": battery.docked,
             "charging": battery.charging,
+            "help": self.robot.help_monitor.state,
             "cliff": latest.get("cliff_detected"),
             "picked_up": latest.get("picked_up"),
             "head": latest.get("head_angle_deg"),
@@ -465,7 +506,7 @@ class Bridge:
                 # Prevent duplicate, unsolicited commands from changing hardware state.
                 error = None
                 try:
-                    if not self.hardware_ready.is_set() and msg.get("type") not in ("tts", "audioLevels"):
+                    if not self.hardware_ready.is_set() and msg.get("type") not in ("tts", "speaker"):
                         raise RuntimeError("Cozmo temporarily disconnected; reconnecting")
                     await asyncio.to_thread(self.execute, msg)
                 except Exception as exc:
@@ -499,7 +540,7 @@ class Bridge:
                     await ws.send(json.dumps(hello(
                         self.cfg.name, self.cfg.description, self.cfg.color,
                         self.cfg.max_speed, self.cfg.video, self.cfg.private,
-                        tts_url=self.tts_url, video_url=rtsp_target(self.cfg))))
+                        speaker_url=self.speaker_url, video_url=rtsp_target(self.cfg), speaker=dict(self.speaker))))
                     initial_state = self.current_state()
                     await ws.send(json.dumps(initial_state))
                     self.mrr_connected = True
@@ -539,53 +580,65 @@ class Bridge:
                 pass
 
     async def _dock_recovery_tick(self):
-        """Recover a prolonged hardware outage independently of Wi-Fi retries.
+        """Recover a prolonged loss of physical Wi-Fi association.
 
         A live robot or channel inspection must never be interrupted.
-        The existing hardware outage clock also drives MRR's countdown.
+        MRR registration is independent of this timer.
         """
         if self.recovery_power is None:
             self.recovery_status = "not_configured"
             return
-        since = self._hardware_offline_since
-        if self.hardware_ready.is_set() or since is None:
+        # Only physical Wi-Fi loss authorizes dock recovery, never MRR loss
+        # or a failed PyCozmo handshake while the AP is associated.
+        def eligible():
+            return (not self.hardware_ready.is_set() and not self._reroll_active
+                    and not getattr(self.robot, "ready", False))
+        if not eligible():
             self.recovery_status = "idle"
             self.recovery_outage = None
             self.recovery_next_at = 0.0
-            self.recovery_error = None
             return
-        if self.recovery_outage != since:
-            self.recovery_outage = since
-            self.recovery_next_at = since + 180
-            self.recovery_error = None
-        if (self._reroll_active or getattr(self.robot, "ready", False)
-                or self.hardware_stage in ("connecting_robot", "channel_inspecting_dock", "cleaning_up")):
-            self.recovery_status = "live_robot_session"
+        link = await asyncio.to_thread(self.wifi.link_state)
+        if not eligible():
             return
-        if time.monotonic() < self.recovery_next_at:
+        if link is not False:
+            self.recovery_status = "wifi_connected" if link else "wifi_status_unknown"
+            self.recovery_outage = None
+            self.recovery_next_at = 0.0
+            return
+        now = time.monotonic()
+        if self.recovery_outage is None:
+            self.recovery_outage = now
+            self.recovery_next_at = now + 180
+            self.recovery_error = None
+            LOG.info("Cozmo physical Wi-Fi link absent; dock recovery due in 180s")
+        since = self.recovery_outage
+        if now < self.recovery_next_at:
             self.recovery_status = "waiting"
             return
         if self.stop_event.is_set():
             return
-        # The hardware supervisor is still trying to establish a usable
-        # session. Do not gate recovery on NetworkManager scan results,
-        # which may be stale or fail during association.
         self.recovery_in_progress.set()
         self.recovery_status = "cycling_dock_power"
         self.recovery_attempts += 1
-        LOG.warning("Cozmo hardware unavailable for %.0fs; dock power recovery attempt %d",
+        LOG.warning("Cozmo physical Wi-Fi link absent for %.0fs; dock power recovery attempt %d",
                     time.monotonic() - since, self.recovery_attempts)
         def cycle():
-            if self.recovery_power.state() == "off":
+            power_state = self.recovery_power.state()
+            if self.wifi.link_state() is not False or self.stop_event.is_set() or not eligible():
+                return False
+            if power_state == "off":
                 self.recovery_power.set_power(True)
             else:
                 self.recovery_power.cycle()
+            return True
         task = asyncio.create_task(asyncio.to_thread(cycle))
         try:
-            await asyncio.shield(task)
+            performed = await asyncio.shield(task)
             self.recovery_error = None
-            self.recovery_status = "waiting_after_cycle"
-            LOG.info("Dock power restored; waiting for Cozmo")
+            self.recovery_status = "waiting_after_cycle" if performed else "wifi_connected"
+            if performed:
+                LOG.info("Dock power restored; waiting for Cozmo")
         except asyncio.CancelledError:
             await asyncio.gather(task, return_exceptions=True)
             raise
@@ -620,8 +673,8 @@ class Bridge:
             "enabled": self.dock_power is not None,
             "wifi_recovery_enabled": getattr(self, "recovery_power", None) is not None,
             "wifi_recovery_status": getattr(self, "recovery_status", "idle"),
-            "wifi_recovery_elapsed_seconds": (max(0, int(time.monotonic() - self._hardware_offline_since))
-                if getattr(self, "_hardware_offline_since", None) is not None else 0),
+            "wifi_recovery_elapsed_seconds": (max(0, int(time.monotonic() - self.recovery_outage))
+                if getattr(self, "recovery_outage", None) is not None else 0),
             "wifi_recovery_attempts": getattr(self, "recovery_attempts", 0),
             "wifi_recovery_retry_seconds": max(0, math.ceil(getattr(self, "recovery_next_at", 0) - time.monotonic())),
             "wifi_recovery_error": getattr(self, "recovery_error", None),
@@ -987,6 +1040,8 @@ class Bridge:
                     config = await asyncio.to_thread(load, self.config_path)
                     if self.publisher:
                         self.publisher.configure(**{key: getattr(config, key) for key in VIDEO_DEFAULTS})
+                    with self.robot.lock:
+                        self.robot.playback_gain = config.playback_gain
                     camera = {key: getattr(config, key) for key in CAMERA_DEFAULTS}
                     if camera != saved_camera:
                         await asyncio.to_thread(self.robot.set_camera_input, **camera)

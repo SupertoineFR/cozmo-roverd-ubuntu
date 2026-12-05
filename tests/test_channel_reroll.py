@@ -246,8 +246,10 @@ def test_preflight_frames_do_not_enter_rtsp():
         bridge.handle_frame("early-frame")
         assert frames == [] and analyzed == []
         bridge.hardware_ready.set()
-        bridge.handle_frame("live-frame")
-        assert frames == ["live-frame"] and analyzed == ["live-frame"]
+        from PIL import Image
+        frame = Image.new("RGB", (320, 240))
+        bridge.handle_frame(frame)
+        assert frames == [frame] and analyzed == [frame]
     asyncio.run(scenario())
 
 
@@ -356,56 +358,131 @@ def test_old_configuration_without_reroll_is_disabled(tmp_path):
     assert c.channel_reroll_enabled is False
 
 
-def test_dock_recovery_uses_outage_clock_even_without_channel_reroll(monkeypatch):
+def test_dock_recovery_requires_continuous_physical_wifi_loss(monkeypatch):
     async def scenario():
         bridge = Bridge(config(channel_reroll_enabled=False))
         power = FakePower()
         bridge.recovery_power = power
         bridge.hardware_stage = "connecting_wifi"
-        bridge._hardware_offline_since = 100
-        now = [279]
+        bridge.wifi.link_state = lambda: False
+        now = [100]
         monkeypatch.setattr("cozmo_roverd.main.time.monotonic", lambda: now[0])
-        def forbidden(*args):
-            raise AssertionError("Recovery must not depend on Wi-Fi polling")
-        bridge.wifi.active = forbidden
+        await bridge._dock_recovery_tick()
+        now[0] = 279
         await bridge._dock_recovery_tick()
         assert power.actions == []
         now[0] = 280
         await bridge._dock_recovery_tick()
         assert power.actions == ["state", "cycle"]
-        assert bridge.recovery_attempts == 1
-        now[0] = 459
+        now[0] = 460
+        bridge.wifi.link_state = lambda: True
         await bridge._dock_recovery_tick()
+        assert len(power.actions) == 2
+        assert bridge.recovery_status == "wifi_connected"
+        assert bridge.recovery_next_at == 0
+    asyncio.run(scenario())
+
+
+def test_dock_recovery_never_cycles_live_or_unknown_link(monkeypatch):
+    async def scenario():
+        bridge, power = bridge_case(config())
+        bridge.recovery_power = power
+        bridge.hardware_stage = "connecting_wifi"
+        now = [100]
+        monkeypatch.setattr("cozmo_roverd.main.time.monotonic", lambda: now[0])
+        bridge.wifi.link_state = lambda: None
+        await bridge._dock_recovery_tick()
+        now[0] = 500
+        await bridge._dock_recovery_tick()
+        assert power.actions == []
+        bridge.robot.ready = True
+        bridge.wifi.link_state = lambda: False
+        await bridge._dock_recovery_tick()
+        assert power.actions == []
+    asyncio.run(scenario())
+
+
+def test_recovery_and_channel_reroll_share_lifecycle(monkeypatch):
+    async def scenario():
+        bridge, power = bridge_case(config(), channels=(1, 6))
+        bridge.recovery_power = power
+        now = [100.0]
+        monkeypatch.setattr("cozmo_roverd.main.time.monotonic", lambda: now[0])
+        link = [False]
+        bridge.wifi.link_state = lambda: link[0]
+        bridge.hardware_stage = "connecting_wifi"
+        await bridge._dock_recovery_tick()
+        now[0] = 280
+        await bridge._dock_recovery_tick()
+        assert power.actions == ["state", "cycle"]
+        link[0] = True
+        await bridge._dock_recovery_tick()
+        assert bridge.recovery_next_at == 0
+        # At the wrong channel, recovery must not compete with the intentional
+        # shutdown and power cycle, even if Wi-Fi vanishes during that cycle.
+        original = bridge._restart_docked_for_channel
+        async def restart():
+            bridge._reroll_active = True
+            link[0] = False
+            now[0] = 700
+            await bridge._dock_recovery_tick()
+            assert power.actions == ["state", "cycle", "state"]
+            bridge._reroll_active = False
+            await original()
+            link[0] = True
+        bridge._restart_docked_for_channel = restart
+        async def no_wait(*args, **kwargs):
+            return None
+        monkeypatch.setattr("cozmo_roverd.main.asyncio.sleep", no_wait)
+        await bridge._prepare_channel()
+        assert bridge.channel_actual == 6
+        assert bridge.robot.actions == ["inspect", "shutdown", "close", "inspect"]
+        assert power.actions == ["state", "cycle", "state", "cycle", "wifi_wait"]
+        bridge.robot.promote_inspection()
+        bridge.hardware_ready.set()
+        bridge.mrr_connected = False
+        now[0] = 1100
+        await bridge._dock_recovery_tick()
+        assert power.actions.count("cycle") == 2
+        assert bridge._mrr_offline_remaining() is None
+    asyncio.run(scenario())
+
+
+def test_dock_recovery_timer_survives_disconnected_supervisor_stage_changes(monkeypatch):
+    async def scenario():
+        bridge = Bridge(config(channel_reroll_enabled=False))
+        power = FakePower()
+        bridge.recovery_power = power
+        bridge.wifi.link_state = lambda: False
+        now = [100.0]
+        monkeypatch.setattr("cozmo_roverd.main.time.monotonic", lambda: now[0])
+        for stage, elapsed in (("connecting_wifi", 0), ("retrying", 60),
+                               ("cleaning_up", 120), ("connecting_wifi", 179),
+                               ("retrying", 180)):
+            bridge.hardware_stage = stage
+            now[0] = 100 + elapsed
+            await bridge._dock_recovery_tick()
+            if elapsed < 180:
+                assert power.actions == []
         assert power.actions == ["state", "cycle"]
         now[0] = 460
         await bridge._dock_recovery_tick()
         assert power.actions == ["state", "cycle", "state", "cycle"]
-        bridge.hardware_ready.set()
-        now[0] = 700
-        await bridge._dock_recovery_tick()
-        assert bridge.recovery_status == "idle"
-        assert bridge.recovery_next_at == 0
-        assert len(power.actions) == 4
     asyncio.run(scenario())
 
 
-def test_dock_recovery_preserves_live_inspection_and_reports_failure(monkeypatch):
+def test_multiple_rerolls_reconnect_before_each_inspection(monkeypatch):
+    async def no_wait(*args, **kwargs):
+        return None
+    monkeypatch.setattr("cozmo_roverd.main.asyncio.sleep", no_wait)
     async def scenario():
-        bridge, power = bridge_case(config())
-        bridge.recovery_power = power
-        bridge._hardware_offline_since = 100
-        monkeypatch.setattr("cozmo_roverd.main.time.monotonic", lambda: 300)
-        bridge.robot.ready = True
-        await bridge._dock_recovery_tick()
-        assert power.actions == []
-        bridge.robot.ready = False
-        bridge.hardware_stage = "connecting_wifi"
-        def fail():
-            raise DockPowerError("switch unavailable")
-        power.cycle = fail
-        await bridge._dock_recovery_tick()
-        assert bridge.recovery_status == "error"
-        assert bridge.recovery_error == "switch unavailable"
-        assert bridge.recovery_next_at == 480
-        assert not bridge.recovery_in_progress.is_set()
+        bridge, power = bridge_case(config(), channels=(1, 11, 6))
+        await bridge._prepare_channel()
+        assert bridge.robot.actions == ["inspect", "shutdown", "close",
+                                        "inspect", "shutdown", "close", "inspect"]
+        assert power.actions == ["state", "cycle", "wifi_wait",
+                                 "state", "cycle", "wifi_wait"]
+        assert bridge.channel_actual == 6
+        assert bridge.channel_attempts == 2
+        assert not bridge.hardware_ready.is_set()
     asyncio.run(scenario())

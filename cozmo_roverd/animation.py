@@ -1,6 +1,5 @@
 """Bounded, connection-local animation playback and reliable recovery."""
 import logging
-import math
 import os
 import select
 import struct
@@ -48,8 +47,6 @@ class Animation:
         self.robot, self.cli = robot, cli
         self.lock = threading.Lock()
         self.stop = threading.Event()
-        self.horn = None
-        self.horn_index = 0
         self.face = None
         self.frames = 0
         self.backoffs = 0
@@ -59,8 +56,8 @@ class Animation:
 
     def start(self):
         self.play_thread.start()
-        if getattr(self.robot, "tts_stream_url", ""):
-            self.stream_thread = threading.Thread(target=self.stream_loop, daemon=True, name="cozmo-tts-rtsp")
+        if getattr(self.robot, "speaker_stream_url", ""):
+            self.stream_thread = threading.Thread(target=self.stream_loop, daemon=True, name="cozmo-speaker-rtsp")
             self.stream_thread.start()
 
     def stream_loop(self):
@@ -71,8 +68,8 @@ class Animation:
             try:
                 proc = subprocess.Popen([
                     "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
-                    "-rtsp_transport", "tcp", "-timeout", "5000000",
-                    "-i", self.robot.tts_stream_url, "-map", "0:a:0",
+                    "-rtsp_transport", "udp", "-timeout", "5000000",
+                    "-i", self.robot.speaker_stream_url, "-map", "0:a:0",
                     "-vn", "-ac", "1", "-ar", "22320", "-f", "s16le", "pipe:1"],
                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
                 pending = bytearray()
@@ -80,11 +77,11 @@ class Animation:
                 while not self.stop.is_set():
                     if not select.select([proc.stdout], [], [], .1)[0]:
                         if time.monotonic() - last_data > 10:
-                            raise RuntimeError("TTS stream timed out")
+                            raise RuntimeError("Speaker stream timed out")
                         continue
                     chunk = os.read(proc.stdout.fileno(), 8192)
                     if not chunk:
-                        raise RuntimeError("TTS stream ended")
+                        raise RuntimeError("Speaker stream ended")
                     last_data = time.monotonic()
                     pending.extend(chunk)
                     while len(pending) >= 1488:
@@ -97,7 +94,7 @@ class Animation:
             except Exception as exc:
                 if not self.stop.is_set():
                     self.robot.last_tts_error = str(exc)[:180]
-                    LOG.debug("TTS RTSP reconnect: %s", exc)
+                    LOG.debug("Speaker RTSP reconnect: %s", exc)
             finally:
                 if proc is not None:
                     if proc.poll() is None:
@@ -115,39 +112,16 @@ class Animation:
         samples = struct.unpack("<744h", pcm)
         # Fixed linear scaling retains the local speaker calibration without
         # normalizing every frame (which would amplify idle noise).
-        gain = self.robot.tts_gain / 32768 * getattr(self.robot, "mrr_tts_gain", 1.0)
-        if not gain or not any(samples):
+        gain = self.robot.playback_gain / 32768
+        if not gain or not self.robot.speaker_volume or not any(samples):
             return None
         return bytes(ulaw(max(-32768, min(32767, round(s * gain)))) for s in samples)
-
-    def set_horn(self, waveform, freqs):
-        with self.lock:
-            self.horn = (waveform, tuple(freqs), time.monotonic()+2.0) if freqs else None
-            self.horn_index = 0
-
-    def horn_frame(self, now):
-        if self.horn is None:
-            return None
-        waveform,freqs,deadline = self.horn
-        if now >= deadline:
-            self.horn = None
-            return None
-        peak = min(32767, self.robot.horn_gain * getattr(self.robot, "mrr_horn_gain", 1.0))
-        samples = []
-        for i in range(744):
-            t = (self.horn_index+i)/22320
-            env = min(1.0,t/.02,max(0,deadline-now)/.06)
-            v = sum(math.sin(2*math.pi*f*t) if waveform=="sine"
-                    else 2*((f*t)%1)-1 for f in freqs)/len(freqs)
-            samples.append(ulaw(round(peak*env*v)))
-        self.horn_index += 744
-        return bytes(samples)
 
     def play_loop(self):
         from pycozmo.protocol_encoder import OutputAudio, OutputSilence, DisplayImage
         sender = self.cli.conn.send_thread
         try:
-            self.cli.set_volume(self.robot.speaker_volume)
+            applied_volume = None
             while not self.stop.is_set():
                 start = time.monotonic()
                 with self.robot.lock:
@@ -157,18 +131,19 @@ class Animation:
                         pending = len(sender.window.get())
                     if pending >= 4 or sender.queue.qsize() or start-self.robot._animation_control_at < .08:
                         self.backoffs += 1
-                    else:
                         with self.lock:
-                            streamed = self.stream_frame()
-                            sample = self.horn_frame(start)
-                            is_horn = sample is not None
-                            if sample is None:
-                                sample = streamed
+                            if self.stream_audio:
+                                self.stream_audio.popleft()
+                    else:
+                        if applied_volume != self.robot.speaker_volume:
+                            self.cli.set_volume(self.robot.speaker_volume)
+                            applied_volume = self.robot.speaker_volume
+                        with self.lock:
+                            sample = self.stream_frame()
                             face,self.face = self.face,None
                         if sample is not None:
                             self.cli.conn.send(OutputAudio(samples=sample))
-                            if not is_horn:
-                                self.robot.last_tts_played_at = time.monotonic()
+                            self.robot.last_tts_played_at = time.monotonic()
                         elif face is not None:
                             self.cli.conn.send(OutputSilence())
                         if sample is not None or face is not None:
@@ -186,7 +161,6 @@ class Animation:
 
     def close(self):
         self.stop.set()
-        self.wake.set()
         self.play_thread.join(timeout=1)
         if self.stream_thread is not None:
             self.stream_thread.join(timeout=2)

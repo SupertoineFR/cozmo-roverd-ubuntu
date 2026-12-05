@@ -18,6 +18,8 @@ ProtectHome=true
 ProtectSystem=full
 ReadWritePaths=/var/log /run
 PrivateTmp=true
+StateDirectory=cozmo-roverd
+StateDirectoryMode=0700
 RuntimeDirectory=cozmo-roverd
 RuntimeDirectoryMode=0755
 

@@ -16,10 +16,11 @@ from .telemetry import snapshot
 from .config import camera_options
 from collections import deque
 from .robot_packet import BatteryTracker, snapshot_packet
+from .help_monitor import HelpMonitor
 LOG = logging.getLogger(__name__)
 
 class Robot:
-    def __init__(self, *, max_speed, on_state, on_sensor, on_frame, camera_mode="auto", camera_enabled=True, speaker_volume=65535, tts_gain=9000, horn_gain=9000, camera_color=True, camera_resolution="QVGA"):
+    def __init__(self, *, max_speed, on_state, on_sensor, on_frame, camera_mode="auto", camera_enabled=True, speaker_volume=65535, playback_gain=9000, camera_color=True, camera_resolution="QVGA"):
         self.max_speed = max_speed
         self.camera_mode = camera_mode
         self.camera_enabled = camera_enabled
@@ -65,6 +66,7 @@ class Robot:
         self.commanded_wheels = (0, 0)
         self.ready = False
         self.battery = BatteryTracker()
+        self.help_monitor = HelpMonitor()
         self.packets_received = 0
         self._state_queue = queue.Queue(maxsize=1)
         self._state_worker = None
@@ -85,12 +87,8 @@ class Robot:
         self.last_packet_error = None
         self.packet_status = {}
         self.speaker_volume = speaker_volume
-        self.tts_gain = tts_gain
-        self.horn_gain = horn_gain
-        self.tts_stream_url = ""
-        self.mrr_tts_gain = 1.0
-        self.mrr_horn_gain = 1.0
-        self.mrr_forward_gain = 1.0
+        self.playback_gain = playback_gain
+        self.speaker_stream_url = ""
         self.last_tts = ""
         self.last_tts_error = None
         self._tts_transport_faulted = False
@@ -437,8 +435,12 @@ class Robot:
                 self.last_packet_error = str(exc)[:160]
             data["battery_tracking"] = battery.diagnostic()
             data["packet_count"] = self.packets_received
+            previous_help = self.help_monitor.state
+            if not self._inspection_mode:
+                self.help_monitor.observe(data, self.commanded_wheels, now, docked=bool(contact))
+            data["help"] = self.help_monitor.state
             self.latest = data
-            changed = old != (self.on_charger, self.charging, self.cliff,
+            changed = previous_help != self.help_monitor.state or old != (self.on_charger, self.charging, self.cliff,
                              self.picked_up, self.dock_assist)
             if changed:
                 self.on_state()
@@ -1049,14 +1051,9 @@ class Robot:
             played = getattr(self.client.anim_controller,"num_audio_frames_played",None) if self.client else None
             return {
                 "speaker_volume": self.speaker_volume,
-                "tts_gain": self.tts_gain,
-                "horn_gain": self.horn_gain,
+                "playback_gain": self.playback_gain,
                 "audio_codec": "pycozmo",
-                "mrr_audio_levels_ignored": False,
-                "mrr_tts_gain": self.mrr_tts_gain,
-                "mrr_horn_gain": self.mrr_horn_gain,
-                "mrr_forward_gain": self.mrr_forward_gain,
-                "tts_source": "server_rtsp",
+                "source": "server_speaker_rtsp",
                 "last_message": self.last_tts,
                 "last_error": self.last_tts_error,
                 "last_queued_frames": self.last_tts_frames,
@@ -1066,13 +1063,6 @@ class Robot:
                 "speaker_disabled_after_transport_failure": self._tts_transport_faulted,
                 "hardware_speech_enabled": anim is not None,
             }
-
-    def set_audio_levels(self, levels):
-        with self.lock:
-            for key, attr in (("ttsGain", "mrr_tts_gain"), ("hornGain", "mrr_horn_gain"),
-                              ("forwardGain", "mrr_forward_gain")):
-                if key in levels:
-                    setattr(self, attr, levels[key])
 
     def note_tts(self, text):
         message = " ".join(str(text).split())[:512]
@@ -1123,20 +1113,6 @@ class Robot:
             with anim.lock:
                 anim.stream_audio.clear()
 
-    def horn(self, action, waveform, freqs):
-        with self.lock:
-            if self._animation is None or not self.ready:
-                raise RuntimeError("Cozmo disconnected")
-            if action in ("stop","off"):
-                self._animation.set_horn("sine",[])
-            elif action in ("start","on","honk"):
-                if not isinstance(freqs,list):
-                    raise ValueError("Horn frequencies must be an array")
-                valid = [float(f) for f in freqs if type(f) in (int,float) and math.isfinite(f) and 0<f<11160][:4]
-                self._animation.set_horn("sine" if waveform=="sine" else "saw",valid)
-            else:
-                raise ValueError("Unsupported horn action")
-
     def close(self):
         """Release the robot promptly without network writes on a dead link.
 
@@ -1184,6 +1160,7 @@ class Robot:
             anim.close()
         if cli is None:
             self._stop_packet_workers()
+            self.help_monitor.pause()
             return
         LOG.info("Closing local PyCozmo client for reconnection")
         try:
@@ -1192,3 +1169,4 @@ class Robot:
             LOG.exception("Could not close PyCozmo client")
         finally:
             self._stop_packet_workers()
+            self.help_monitor.pause()

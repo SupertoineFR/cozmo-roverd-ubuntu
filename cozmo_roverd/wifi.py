@@ -125,6 +125,7 @@ class Wifi:
             except Exception as exc:
                 LOG.warning("Cozmo Wi-Fi unavailable: %s; retry in 3 seconds", exc)
                 time.sleep(3)
+
         raise RuntimeError("Cozmo Wi-Fi wait stopped")
 
     def active(self) -> bool:
@@ -132,6 +133,25 @@ class Wifi:
             return nm("-g", "GENERAL.CONNECTION", "device", "show", self.cfg.interface) == self.profile
         except Exception:
             return False
+
+    def link_state(self):
+        """Physical association, independent of NetworkManager profile activation."""
+        try:
+            result = subprocess.run(["iw", "dev", self.cfg.interface, "link"],
+                                    capture_output=True, text=True, timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if result.returncode:
+            return None
+        if "Not connected" in result.stdout:
+            return False
+        if "Connected to " in result.stdout:
+            for line in result.stdout.splitlines():
+                field = line.strip()
+                if field.startswith("SSID:"):
+                    return field.partition(":")[2].strip() == self.cfg.ssid
+            return None
+        return None
 
     def channel(self) -> int | None:
         """Read the associated AP frequency without scanning or bouncing Wi-Fi.
